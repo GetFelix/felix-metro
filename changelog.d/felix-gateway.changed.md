@@ -1,0 +1,1 @@
+- The dev stack runs felix-gateway 0.11.0, since older gateways cannot connect to a Felix 0.8 broker.

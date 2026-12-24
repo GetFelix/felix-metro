@@ -1,2 +1,1 @@
 - Built on Felix 0.8.0: the sim's `felix-client` and `felix-wire` pins, the dev stack and CI images.
-- The dev stack runs felix-gateway 0.11.0, since older gateways cannot connect to a Felix 0.8 broker.
