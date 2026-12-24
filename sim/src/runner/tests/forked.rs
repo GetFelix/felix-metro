@@ -716,3 +716,17 @@ fn a_root_city_has_a_limited_number_of_forks_forks_of_forks_included() {
         Err(REFUSED_FORK_LIMIT)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_change_while_copying_does_not_stop_the_fork() {
+    let parent = Memory::healthy();
+    run_city("harbor", harbor(), quick(600), parent.clone())
+        .await
+        .unwrap();
+    let fork = leader_changes(Fault::LeaderChange);
+    copy_history(&parent, &fork, 4, 500, retry()).await.unwrap();
+    assert_offsets_named(&fork);
+    for district in 0..4 {
+        assert_eq!(fork.records(district).len(), 501, "district {district}");
+    }
+}

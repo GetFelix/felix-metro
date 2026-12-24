@@ -163,8 +163,8 @@ not depend on how the stream hashes entity keys, and the commit's entity key
 (`d<NN>`) is only a label. Anything else that reads a district, such as the web client
 through the gateway, names the shard the same way: `read`, `subscribe` and
 `state_get` all take a `shard`. This needs a broker that advertises explicit shards
-(Felix 0.6.1 or later) and, for the page, a gateway with the `shards` feature (0.8.0
-for `state_get`).
+(Felix 0.6.1 or later) and, for the page, a gateway with the `shards` feature. With
+Felix 0.8 that is gateway 0.11.1 or later.
 
 The sim refuses to start on a stream with fewer shards than the city has districts.
 Changing a stream's shard count later is unsupported: create a new city instead.

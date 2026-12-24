@@ -356,10 +356,13 @@ async fn copy_district<L: Log>(
             record
                 .events
                 .retain(|event| !matches!(event, Event::Forked { .. }));
-            let bytes = record.encode().context("encode a copied record")?;
-            commit_until_written(child, district, at, bytes, (keyframe, None), retry).await?;
+            let (offset, _) =
+                commit_until_written(child, district, at, record, None, retry).await?;
+            if keyframe {
+                keyframe_at = Some(offset);
+            }
             copied += 1;
-            at += 1;
+            at = offset + 1;
             if copied == end {
                 break;
             }
