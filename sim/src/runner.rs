@@ -32,6 +32,9 @@ pub enum Write {
     Refused { tail: u64 },
 }
 
+/// Records with their offsets, and the offset to read on from.
+pub type Page = (Vec<(u64, Vec<u8>)>, u64);
+
 /// Where a city's districts are committed. Every commit says the offset it
 /// must land at, so the log knows a stale writer or a repeated record.
 pub trait Log: Clone + Send + Sync + 'static {
@@ -58,18 +61,24 @@ pub trait Log: Clone + Send + Sync + 'static {
         offset: u64,
     ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 
+    /// The offset of the first record `district`'s log holds, or where the first
+    /// will land in an empty one. A Felix log does not start at 0. Fails like a
+    /// read once retention has trimmed the start.
+    fn first_offset(&self, district: u16) -> impl Future<Output = Result<u64>> + Send;
+
     /// The offset of the newest keyframe `district` committed, or `None` before
     /// its first.
     fn keyframe(&self, district: u16) -> impl Future<Output = Result<Option<u64>>> + Send;
 
     /// Up to `max` records of `district` from `offset` on, each with its
-    /// offset. Empty at the tail.
+    /// offset, and the offset to read on from. Empty only at the tail, where
+    /// that offset is the next to be written. Some offsets hold no record.
     fn read_from(
         &self,
         district: u16,
         offset: u64,
         max: u32,
-    ) -> impl Future<Output = Result<Vec<(u64, Vec<u8>)>>> + Send;
+    ) -> impl Future<Output = Result<Page>> + Send;
 
     /// The commands at offsets `from..until` of the city's command stream, less
     /// any that carry no sender stamp.
@@ -223,7 +232,16 @@ pub async fn run_with_history<L: Log>(
     let mut cursor = inbox.is_some().then_some(0);
     let retry = Retry::of(&settings);
     let (mut world, mut speed) = match &history {
-        None => (World::new(city), check_speed(settings.ticks_per_second)?),
+        None => {
+            for (district, shard) in shards.iter_mut().enumerate() {
+                shard.next = retrying(retry, "find where the log starts", || {
+                    log.first_offset(district as u16)
+                })
+                .await
+                .with_context(|| format!("district {district}"))?;
+            }
+            (World::new(city), check_speed(settings.ticks_per_second)?)
+        }
         Some(history) => {
             settings.epoch = history.epoch();
             cursor = history.commands_from();
@@ -580,15 +598,13 @@ async fn commit_tick<L: Log>(
         let commanded = std::mem::take(&mut commanded[district]);
         let shard = shards[district];
         let keyframe = step.keyframe.is_some();
-        // A keyframe names itself, which the expected offset makes possible.
-        let keyframe_offset = if keyframe { shard.next } else { shard.keyframe };
         let record = TickRecord {
             header: Header {
                 epoch: tick.epoch,
                 district: district as u16,
                 tick: tick.number,
                 speed: tick.speed,
-                keyframe_offset,
+                keyframe_offset: shard.keyframe,
                 wall_us: tick.wall_us,
             },
             keyframe: step.keyframe,
@@ -601,9 +617,6 @@ async fn commit_tick<L: Log>(
                 .chain(tick.cursor.map(|next| Event::CommandCursor { next }))
                 .collect(),
         };
-        let bytes = record
-            .encode()
-            .with_context(|| format!("encode district {district} tick {}", tick.number))?;
         let log = log.clone();
         let marked = if district == 0 {
             tick.marked.clone()
@@ -611,26 +624,26 @@ async fn commit_tick<L: Log>(
             None
         };
         commits.spawn(async move {
-            let attempts = commit_until_written(
+            let (offset, attempts) = commit_until_written(
                 &log,
                 district as u16,
                 shard.next,
-                bytes,
-                (keyframe, marked.as_ref()),
+                record,
+                marked.as_ref(),
                 retry,
             )
             .await?;
-            Ok::<_, anyhow::Error>((district, keyframe, attempts))
+            Ok::<_, anyhow::Error>((district, keyframe, offset, attempts))
         });
     }
     let mut retries = 0;
     while let Some(done) = commits.join_next().await {
-        let (district, keyframe, attempts) = done.context("a commit task stopped")??;
+        let (district, keyframe, offset, attempts) = done.context("a commit task stopped")??;
         let shard = &mut shards[district];
         if keyframe {
-            shard.keyframe = shard.next;
+            shard.keyframe = offset;
         }
-        shard.next += 1;
+        shard.next = offset + 1;
         retries += u64::from(attempts - 1);
     }
     Ok(retries)
@@ -746,8 +759,8 @@ struct WarmUp {
 }
 
 /// Commits ticks `0..ticks` of a new city without waiting out their periods.
-/// Each district has its own committer, one record at a time at the offset the
-/// stepping already knows, so the expected-offset fence holds and a district
+/// Each district has its own committer, one record at a time at the offset after
+/// its last one, so the expected-offset fence holds and a district
 /// can run ahead of the others by up to [`WARMUP_AHEAD`] ticks. Records are
 /// stamped as if the ticks had run at `speed` and ended where this started, so
 /// wall time and tick agree for anything that maps one to the other. Returns
@@ -773,25 +786,24 @@ async fn warm_up<L: Log>(
     let mut senders = Vec::new();
     let mut committers = JoinSet::new();
     for (district, shard) in shards.iter().enumerate() {
-        let (send, mut inbox) = mpsc::channel::<(Vec<u8>, bool)>(WARMUP_AHEAD);
+        let (send, mut inbox) = mpsc::channel::<TickRecord>(WARMUP_AHEAD);
         senders.push(send);
-        let (log, mut next) = (log.clone(), shard.next);
+        let (log, mut shard) = (log.clone(), *shard);
         committers.spawn(async move {
             let mut retries = 0u64;
-            while let Some((bytes, keyframe)) = inbox.recv().await {
-                let attempts = commit_until_written(
-                    &log,
-                    district as u16,
-                    next,
-                    bytes,
-                    (keyframe, None),
-                    retry,
-                )
-                .await?;
+            while let Some(mut record) = inbox.recv().await {
+                let keyframe = record.keyframe.is_some();
+                record.header.keyframe_offset = shard.keyframe;
+                let (offset, attempts) =
+                    commit_until_written(&log, district as u16, shard.next, record, None, retry)
+                        .await?;
                 retries += u64::from(attempts - 1);
-                next += 1;
+                if keyframe {
+                    shard.keyframe = offset;
+                }
+                shard.next = offset + 1;
             }
-            Ok::<_, anyhow::Error>(retries)
+            Ok::<_, anyhow::Error>((district, shard, retries))
         });
     }
     let mut stopped = false;
@@ -799,16 +811,15 @@ async fn warm_up<L: Log>(
         let tick = world.next_tick();
         let wall_us = go_live.saturating_sub(u64::from(ticks - tick) * period_us);
         for (district, step) in world.step().into_iter().enumerate() {
-            let shard = &mut shards[district];
             let keyframe = step.keyframe.is_some();
-            let keyframe_offset = if keyframe { shard.next } else { shard.keyframe };
             let record = TickRecord {
                 header: Header {
                     epoch: settings.epoch,
                     district: district as u16,
                     tick,
                     speed,
-                    keyframe_offset,
+                    // Set by the committer, which knows where records land.
+                    keyframe_offset: 0,
                     wall_us,
                 },
                 keyframe: step.keyframe,
@@ -822,14 +833,7 @@ async fn warm_up<L: Log>(
                     )
                     .collect(),
             };
-            let bytes = record
-                .encode()
-                .with_context(|| format!("encode district {district} tick {tick}"))?;
-            if keyframe {
-                shard.keyframe = shard.next;
-            }
-            shard.next += 1;
-            if senders[district].send((bytes, keyframe)).await.is_err() {
+            if senders[district].send(record).await.is_err() {
                 // The committer ended; its error is below.
                 stopped = true;
                 break 'ticks;
@@ -839,7 +843,9 @@ async fn warm_up<L: Log>(
     drop(senders);
     let mut retries = 0u64;
     while let Some(done) = committers.join_next().await {
-        retries += done.context("a warm-up commit task stopped")??;
+        let (district, shard, sent_again) = done.context("a warm-up commit task stopped")??;
+        shards[district] = shard;
+        retries += sent_again;
     }
     anyhow::ensure!(!stopped, "a warm-up committer stopped early");
     info!(
@@ -864,15 +870,29 @@ fn is_permanent(err: &anyhow::Error) -> bool {
             .is_some_and(|e| e.retry == RetryClass::Fatal)
 }
 
-/// Sends `bytes` until the log has it, and returns how many sends that took.
+/// Sends `record` until the log has it, and returns the offset it landed at and
+/// how many sends that took. That is `expected`, or later when the offsets from
+/// there hold no record, as a new leader leaves them. A keyframe is made to name
+/// the offset it lands at.
 pub(crate) async fn commit_until_written<L: Log>(
     log: &L,
     district: u16,
-    expected: u64,
-    bytes: Vec<u8>,
-    (keyframe, marked): (bool, Option<&Marked>),
+    mut expected: u64,
+    mut record: TickRecord,
+    marked: Option<&Marked>,
     retry: Retry,
-) -> Result<u32> {
+) -> Result<(u64, u32)> {
+    let keyframe = record.keyframe.is_some();
+    let tick = record.header.tick;
+    let mut encode = |at: u64| {
+        if keyframe {
+            record.header.keyframe_offset = at;
+        }
+        record
+            .encode()
+            .with_context(|| format!("encode district {district} tick {tick}"))
+    };
+    let mut bytes = encode(expected)?;
     let mut wait = retry.backoff;
     let mut failures = 0u32;
     let mut permanent = 0u32;
@@ -883,18 +903,39 @@ pub(crate) async fn commit_until_written<L: Log>(
         )
         .await;
         match answer {
-            Ok(Ok(Write::Written)) => return Ok(attempt),
-            // An earlier send may have landed after we gave up on it. Only the
-            // record itself says so: a second writer could be at `expected`.
-            Ok(Ok(Write::Refused { tail })) if attempt > 1 && tail == expected + 1 => {
-                match log.read(district, expected).await {
-                    Ok(Some(stored)) if stored == bytes => return Ok(attempt),
-                    Ok(_) => bail!(
-                        "district {district}: offset {expected} holds a record this sim did not write; another sim is writing it"
-                    ),
+            Ok(Ok(Write::Written)) => return Ok((expected, attempt)),
+            Ok(Ok(Write::Refused { tail })) if tail > expected => {
+                // Only the records say why the log moved: an earlier send of
+                // ours, a second writer, or offsets that hold nothing.
+                match log.read_from(district, expected, 1).await {
+                    Ok((records, next)) => match records.first() {
+                        // An earlier send may have landed after we gave up on it.
+                        Some((at, stored))
+                            if attempt > 1 && *at == expected && *stored == bytes =>
+                        {
+                            return Ok((expected, attempt));
+                        }
+                        Some(_) if attempt > 1 => bail!(
+                            "district {district}: offset {expected} holds a record this sim did not write; another sim is writing it"
+                        ),
+                        Some(_) => bail!(
+                            "district {district}: the log is at {tail}, not {expected}; another sim is writing it"
+                        ),
+                        None => {
+                            failures += 1;
+                            warn!(
+                                district,
+                                expected, tail, "no record where the log moved on, appending again"
+                            );
+                            if next > expected {
+                                expected = next;
+                                bytes = encode(expected)?;
+                            }
+                        }
+                    },
                     Err(err) => {
                         failures += 1;
-                        warn!(district, expected, attempt, error = %format!("{err:#}"), "could not read back the record, sending again");
+                        warn!(district, expected, attempt, error = %format!("{err:#}"), "could not read back the log, sending again");
                     }
                 }
             }

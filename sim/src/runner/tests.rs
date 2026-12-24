@@ -24,6 +24,13 @@ enum Fault {
     Foreign,
     /// Answer with an error that sending again cannot fix.
     Permanent,
+    /// A new leader takes the offset for no record, then answers the commit.
+    LeaderChange,
+    /// A new leader takes the offset for no record, and the commit never answers.
+    LeaderChangeUnanswered,
+    /// A new leader takes the offset for no record and another writer appends
+    /// after it, then the commit is answered.
+    LeaderChangeThenForeign,
 }
 
 type Script = Arc<dyn Fn(u16, u64, u32) -> Option<Fault> + Send + Sync>;
@@ -41,6 +48,9 @@ struct Memory {
     /// `(district, offset)` of every append, in the order they happened.
     order: Arc<Mutex<Vec<(u16, u64)>>>,
     script: Script,
+    /// The offset of each district's first record. A Felix log on Raft starts
+    /// past 0.
+    base: u64,
     /// The first offset each district still holds, as retention leaves it.
     floors: Arc<Mutex<HashMap<u16, u64>>>,
     /// Called with `(district, offset)` after each append.
@@ -56,6 +66,7 @@ impl Memory {
             commands: Arc::default(),
             sends: Arc::default(),
             order: Arc::default(),
+            base: 0,
             floors: Arc::default(),
             script: Arc::new(script),
             hook: Arc::new(|_, _| {}),
@@ -84,6 +95,20 @@ impl Memory {
         Memory::new(|_, _, _| None)
     }
 
+    /// A healthy log whose first record lands at `base`.
+    fn starting_at(base: u64) -> Memory {
+        let mut log = Memory::healthy();
+        log.base = base;
+        log
+    }
+
+    /// Takes `n` offsets of `district` for no record, as a new leader does.
+    fn leader_change(&self, district: u16, n: usize) {
+        let mut shards = self.shards.lock().unwrap();
+        let shard = shards.entry(district).or_default();
+        shard.extend(std::iter::repeat_n(Vec::new(), n));
+    }
+
     /// Drops what retention would: `district` no longer holds offsets below `floor`.
     fn trim(&self, district: u16, floor: u64) {
         self.floors.lock().unwrap().insert(district, floor);
@@ -102,7 +127,12 @@ impl Memory {
         let shards = self.shards.lock().unwrap();
         shards
             .get(&district)
-            .map(|r| r.iter().map(|b| TickRecord::decode(b).unwrap()).collect())
+            .map(|r| {
+                r.iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| TickRecord::decode(b).unwrap())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -115,10 +145,9 @@ impl Memory {
     ) -> Write {
         let mut shards = self.shards.lock().unwrap();
         let shard = shards.entry(district).or_default();
-        if shard.len() as u64 != expected {
-            return Write::Refused {
-                tail: shard.len() as u64,
-            };
+        let tail = self.base + shard.len() as u64;
+        if tail != expected {
+            return Write::Refused { tail };
         }
         shard.push(record);
         drop(shards);
@@ -165,7 +194,20 @@ impl Log for Memory {
                 self.append(district, expected, vec![9, 9, 9], (false, None));
                 std::future::pending().await
             }
-            Some(Fault::Permanent) => Err(felix_client::CommitError::Unsupported.into()),
+            Some(Fault::LeaderChange) => {
+                self.leader_change(district, 1);
+                Ok(self.append(district, expected, record, state))
+            }
+            Some(Fault::LeaderChangeUnanswered) => {
+                self.leader_change(district, 1);
+                std::future::pending().await
+            }
+            Some(Fault::LeaderChangeThenForeign) => {
+                self.leader_change(district, 1);
+                self.append(district, expected + 1, vec![9, 9, 9], (false, None));
+                Ok(self.append(district, expected, record, state))
+            }
+            Some(Fault::Permanent) => Err(felix_client::CommitError::EventCount(2).into()),
             Some(Fault::Slow(wait)) => {
                 tokio::time::sleep(wait).await;
                 Ok(self.append(district, expected, record, state))
@@ -191,27 +233,50 @@ impl Log for Memory {
         }
         let shards = self.shards.lock().unwrap();
         let shard = shards.get(&district);
-        past_the_tail(offset, shard.map_or(0, Vec::len))?;
-        Ok(shard.and_then(|shard| shard.get(offset as usize).cloned()))
+        past_the_tail(offset, self.base + shard.map_or(0, Vec::len) as u64)?;
+        Ok(offset
+            .checked_sub(self.base)
+            .and_then(|at| shard?.get(at as usize).filter(|b| !b.is_empty()).cloned()))
+    }
+
+    async fn first_offset(&self, district: u16) -> Result<u64> {
+        let floor = self.floor(district);
+        if floor > 0 {
+            return Err(felix_client::SubscribeCursorError {
+                reason: felix_wire::CursorErrorReason::TooOld,
+                requested: 0,
+                available: floor,
+                trim_headers: None,
+            }
+            .into());
+        }
+        let shards = self.shards.lock().unwrap();
+        let shard = shards.get(&district).map_or(&[][..], Vec::as_slice);
+        let empty = shard.iter().take_while(|b| b.is_empty()).count();
+        Ok(self.base + empty as u64)
     }
 
     async fn keyframe(&self, district: u16) -> Result<Option<u64>> {
         Ok(self.keyframes.lock().unwrap().get(&district).copied())
     }
 
-    async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Vec<(u64, Vec<u8>)>> {
+    async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Page> {
         let offset = offset.max(self.floor(district));
         let shards = self.shards.lock().unwrap();
-        past_the_tail(offset, shards.get(&district).map_or(0, Vec::len))?;
-        Ok(shards.get(&district).map_or_else(Vec::new, |shard| {
-            shard
-                .iter()
-                .enumerate()
-                .skip(offset as usize)
-                .take(max as usize)
-                .map(|(at, bytes)| (at as u64, bytes.clone()))
-                .collect()
-        }))
+        let shard = shards.get(&district).map_or(&[][..], Vec::as_slice);
+        past_the_tail(offset, self.base + shard.len() as u64)?;
+        let mut records = Vec::new();
+        let mut next = offset.max(self.base);
+        for bytes in shard.iter().skip((next - self.base) as usize) {
+            if records.len() == max as usize {
+                break;
+            }
+            if !bytes.is_empty() {
+                records.push((next, bytes.clone()));
+            }
+            next += 1;
+        }
+        Ok((records, next))
     }
 
     async fn commands(&self, from: u64, until: u64) -> Result<Vec<Incoming>> {
@@ -227,12 +292,12 @@ impl Log for Memory {
 }
 
 /// Felix answers a read at the tail with nothing and one past it with an error.
-fn past_the_tail(offset: u64, len: usize) -> Result<()> {
-    if offset > len as u64 {
+fn past_the_tail(offset: u64, tail: u64) -> Result<()> {
+    if offset > tail {
         return Err(felix_client::SubscribeCursorError {
             reason: felix_wire::CursorErrorReason::InFuture,
             requested: offset,
-            available: len as u64,
+            available: tail,
             trim_headers: None,
         }
         .into());
@@ -777,6 +842,18 @@ async fn the_log_and_the_city_are_the_same_at_any_speed_and_a_seek_finds_its_tic
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_city_on_a_log_that_starts_past_zero_runs_and_restarts() {
+    let log = Memory::starting_at(2);
+    run_city("harbor", city(), settings(300), log.clone())
+        .await
+        .unwrap();
+    run_city("harbor", city(), settings(500), log.clone())
+        .await
+        .expect("the run over the first one's log");
+    assert_whole(&log, 500);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_log_with_someone_elses_records_stops_the_city() {
     let log = Memory::healthy();
     log.append(1, 0, vec![1, 2, 3], (false, None));
@@ -784,6 +861,89 @@ async fn a_log_with_someone_elses_records_stops_the_city() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("another sim"), "{err:#}");
+}
+
+/// Every keyframe, the records after it and the `keyframe` state name the
+/// offset the keyframe is really at.
+fn assert_offsets_named(log: &Memory) {
+    for district in 0..4 {
+        let mut latest = None;
+        for (offset, bytes) in log.shards.lock().unwrap()[&district].iter().enumerate() {
+            if bytes.is_empty() {
+                continue;
+            }
+            let record = TickRecord::decode(bytes).unwrap();
+            let offset = log.base + offset as u64;
+            if record.keyframe.is_some() {
+                latest = Some(offset);
+            }
+            assert_eq!(
+                Some(record.header.keyframe_offset),
+                latest,
+                "district {district} offset {offset}"
+            );
+        }
+        assert_eq!(
+            log.keyframes.lock().unwrap().get(&district).copied(),
+            latest
+        );
+    }
+}
+
+/// A leader change before an ordinary record and before a keyframe.
+fn leader_changes(fault: Fault) -> Memory {
+    Memory::new(move |district, offset, attempt| {
+        let hit = (district == 2 && offset == 100) || (district == 0 && offset == 240);
+        (hit && attempt == 1).then_some(fault)
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_change_in_a_running_city_does_not_stop_it() {
+    let log = leader_changes(Fault::LeaderChange);
+    run_city("harbor", city(), settings(500), log.clone())
+        .await
+        .unwrap();
+    assert_whole(&log, 500);
+    assert_offsets_named(&log);
+    run_city("harbor", city(), settings(600), log.clone())
+        .await
+        .expect("a restart over the holes");
+    assert_whole(&log, 600);
+    assert_offsets_named(&log);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_finds_no_record_appends_after_the_leader_change() {
+    let log = leader_changes(Fault::LeaderChangeUnanswered);
+    run_city("harbor", city(), settings(300), log.clone())
+        .await
+        .unwrap();
+    assert_whole(&log, 300);
+    assert_offsets_named(&log);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_change_in_the_warmup_does_not_stop_the_city() {
+    let log = leader_changes(Fault::LeaderChange);
+    run_city("harbor", city(), warm(400, 500), log.clone())
+        .await
+        .unwrap();
+    assert_whole(&log, 500);
+    assert_offsets_named(&log);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_change_does_not_hide_another_writer() {
+    let log = Memory::new(|district, offset, attempt| {
+        (district == 1 && offset == 3 && attempt == 1).then_some(Fault::LeaderChangeThenForeign)
+    });
+    let err = run_city("harbor", city(), settings(10), log.clone())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("another sim"), "{err:#}");
+    // Nothing of ours went in after the other writer's record.
+    assert_eq!(log.shards.lock().unwrap()[&1].len(), 5);
 }
 
 fn warm(warmup: u32, stop: u32) -> Settings {

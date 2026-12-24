@@ -396,7 +396,8 @@ density -- harbor 2` in `core/` prints the cars and walkers on the road from the
 
 Each [release](https://github.com/GetFelix/felix-metro/releases) has a compose bundle
 that pulls the published images instead of building them. You need Docker or Podman as
-described below. The compose bundle runs Felix 0.7.3.
+described below. The compose bundle runs Felix 0.8.1. A bundle of an earlier release
+runs the version its `compose.yml` names: v0.3.0 and older run Felix 0.7 or older.
 
 ```sh
 curl -fsSL https://github.com/GetFelix/felix-metro/releases/download/v0.3.0/felix-metro-compose-0.3.0.tar.gz | tar xz
@@ -622,7 +623,7 @@ a Felix change that breaks this repo shows up before the next release. See the
 latest run with `gh run list -R GetFelix/felix-metro --workflow "Felix nightly"
 --limit 1`, or start one from the Actions tab.
 
-The gateway is pinned on its own, by image tag in [`dev/compose.yml`](dev/compose.yml) (0.8.0 today). Move that tag
+The gateway is pinned on its own, by image tag in [`dev/compose.yml`](dev/compose.yml) (0.11.1 today). Move that tag
 when a gateway release adds something the page needs.
 
 ## Contributing

@@ -118,11 +118,12 @@ not needed at the target scale and is left out.
 - **Speed changes the tick rate, not the tick.** Pause, 1×, 2× and 4× step at 0, 4, 8 and 16 Hz. A tick always covers the same city time, so the tick number stays a linear clock and seeking and interpolation never need to know the speed. The log costs the same per city day at any speed; only its rate per real second changes.
 - **Speed belongs to the city, not the viewer.** It is set on the sim, written in every tick header, and changed with a `speed` event, so a seek can turn wall time into ticks across speed changes. A viewer's playback speed while scrubbing is separate and local.
 - **A speed change takes effect between ticks.** The sim reads the requested speed after every district has answered a tick, so the next tick's header carries the new speed and each district's record for it holds a `speed` event; no other tick has one. Changing to 0 commits that tick as the last one (header speed 0), then the clock stops: no records are written while paused and the city clock does not move. A resume continues at the next tick, due at once and at the new rate from then on, with no catch-up burst. Only 0, 4, 8 and 16 are accepted. Seeking goes by tick number and offset, and nothing in `core` reads the speed.
-- **A new city starts with a day behind it.** On its first start, when no district has a record, the sim commits `SIM_WARMUP_HOURS` of ticks (40 by default, so live begins at 16:00 on day 2) as fast as the broker takes them, then runs at its normal speed. Each district has its own committer that sends one record at a time at the offset the stepping already knows, so the expected-offset fence and the per-district order hold, and a district may run up to 256 ticks ahead of another. The warm-up ticks did not happen in real time, so their `wall_us` is spread back from the moment the warm-up began at the speed the city runs at (a tick every 250 ms at 4 Hz), which keeps wall time and tick consistent with the live ticks after them. A restart over a log with records never warms up again, and neither does a city that starts paused or a chapter city (see Chapters). The log-rate goals are about the live rate; the warm-up is one burst of the same records at startup (a city day and a half, well inside the stream's retention) and `report_load` steps the world without the runner, so it is unaffected.
+- **A new city starts with a day behind it.** On its first start, when no district has a record, the sim commits `SIM_WARMUP_HOURS` of ticks (40 by default, so live begins at 16:00 on day 2) as fast as the broker takes them, then runs at its normal speed. Each district has its own committer that sends one record at a time at the offset after its last one, so the expected-offset fence and the per-district order hold, and a district may run up to 256 ticks ahead of another. The warm-up ticks did not happen in real time, so their `wall_us` is spread back from the moment the warm-up began at the speed the city runs at (a tick every 250 ms at 4 Hz), which keeps wall time and tick consistent with the live ticks after them. A restart over a log with records never warms up again, and neither does a city that starts paused or a chapter city (see Chapters). The log-rate goals are about the live rate; the warm-up is one burst of the same records at startup (a city day and a half, well inside the stream's retention) and `report_load` steps the world without the runner, so it is unaffected.
 - **A restart carries on from the log.** A sim started over a city that has records resumes at the next tick, with everything built and everyone where they were. See [Restart](#restart).
 - **The operator sets it** with `SIM_TICKS_PER_SECOND` when a new city starts (a restarted city keeps its own speed) and a loopback-only HTTP endpoint on the sim (`PUT /cities/<name>/speed`). A builder's `speed` command from the command stream does the same, and a nonzero one resumes a paused city.
 - **The tick number is the city's clock.** Every record carries it. "The city at 08:15 on day 3" is a tick number, and the city at a tick is every district rewound to that tick.
-- **Offsets are per district.** Districts are aligned by tick, never by offset.
+- **Offsets are per district.** Districts are aligned by tick, never by offset. A district's first record is not at
+  offset 0, so the sim asks the log where it starts.
 
 ### Restart
 
@@ -783,7 +784,7 @@ record needs the keyframe's offset), a keyframe and its state pointer land
 together, and the sim waits for each answer, so records land in tick order.
 
 Every commit is a `commit_if` at the offset the sim expects the district's shard
-to be at, so the sim always knows the offset a record will have. A keyframe
+to be at. A keyframe
 puts that offset in its own `keyframe_offset` and in the `keyframe` state key
 in the same commit. A stale sim that comes back after a replacement took over is
 refused at the broker instead of writing a second history. A sim that starts
@@ -791,7 +792,10 @@ over a city that already has history resumes it (see [Restart](#restart)).
 
 A district that gets no answer is sent the same bytes again at the same
 expected offset, after a growing wait. If the shard's tail shows the earlier
-send landed, that is the answer. The sim does not move on until every district
+send landed, that is the answer.
+A refusal can also mean that a new Raft leader took offsets for no record. The
+sim reads from the expected offset: with no record there, it appends at the
+tail instead, and with a record it did not write, it stops. The sim does not move on until every district
 has answered, and a slow tick runs late: the next one starts a period after it
 ends, so no tick is skipped and none is made up in a burst.
 
@@ -1178,12 +1182,14 @@ district 0 of the same tick, after the `command` event. That event is what the f
 mark it.
 
 **What is copied.** The fork's log holds the parent's whole history up to the fork tick: each district's records from
-tick 0 through the fork tick are copied into the fork's own stream, in order, with two changes. A `command_cursor`
+tick 0 through the fork tick are copied into the fork's own stream, in order, with these changes. A `command_cursor`
 event names a position on the parent's command stream, so it is rewritten to 0, the start of the fork's own. The
 `epoch` and `wall_us` stay as they were. The parent's `forked` events are left out, so a fork's timeline marks only
 the forks made from it, and a restarted fork never takes a sibling for its own child (a city resumes only forks whose
 name is its own plus one part). Because the copy starts at tick 0 and every district commits one record
-per tick, a record keeps its offset, so `keyframe_offset` and the `keyframe` state key stay true without being edited.
+per tick, a tick's offset is the log's first offset plus the tick. A Felix log does not start at 0, and two logs may not
+start at the same offset, so the copy moves each record's `keyframe_offset` by the difference, and the `keyframe` state
+key is written with the new offset.
 
 The other design is to start the fork's log at the keyframe at or before the fork tick and have the page stitch the
 parent's earlier history on in front. It writes about an hour of records instead of the whole past. It was not chosen
@@ -1293,7 +1299,7 @@ anything is built inside it.
 
 **Felix gaps this design runs into**
 
-1. **The page does not use the gateway's time lookup yet.** felix-gateway 0.8.0 exposes `offset_for_time` behind its `time` feature, but the page still estimates and corrects when it seeks. Using it makes a seek one lookup per district.
+1. **The page does not use the gateway's time lookup yet.** The gateway exposes `offset_for_time` behind its `time` feature, but the page still estimates and corrects when it seeks. Using it makes a seek one lookup per district.
 2. **Per-shard subscribe through the gateway.** Done: the gateway's `read` and `subscribe` take a shard, and the page subscribes to each district's shard (`live.ts`). Kept here because it was a gap when the design was written.
 3. **Tiered storage has no read path.** Offloaded segments cannot be read back, so history older than local retention is gone. Felix tracks the work in [felix#172](https://github.com/GetFelix/felix/issues/172) (offload and cold-tier reads); this project does not enable tiered storage until reads work.
 4. **A commit is not idempotent.** A retried tick can land twice; readers dedupe on `(epoch, district, tick)`.

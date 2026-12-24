@@ -38,6 +38,8 @@ const CLOSED_RETRIES = 2;
 const NEWEST_MS = 1000;
 /** Records of a district handed over at a time by a scan: a city hour. */
 const SCAN_BATCH = TICKS_PER_HOUR;
+/** The most offsets one read for the next record spans. */
+const MAX_SKIP_WINDOW = 1 << 20;
 /** Rounds of seeking while retention moves under it, or while districts settle on one tick. */
 const MAX_ROUNDS = 8;
 
@@ -88,6 +90,8 @@ export interface DistrictSeek {
    * may have begun before the keyframe; empty otherwise. See {@link CityState.recover}.
    */
   before: TickRecord[];
+  /** The offset of each of `records`; absent when they are consecutive and end at `offset`. */
+  offsets?: number[];
 }
 
 export interface SeekResult {
@@ -122,7 +126,7 @@ export class Seeker {
   readonly stats: SeekStats = { reads: 0, hits: 0, readMs: 0, slowestMs: 0, pageSize: 0 };
   private readonly records: Map<number, Known>[];
   private readonly keyframes: Map<string, Known>[];
-  /** The oldest offset retention has left, by district; 0 until a read says otherwise. */
+  /** No record is kept below this offset, by district; 0 until a read says otherwise. */
   private readonly oldest: number[];
   /** The newest record each district had when last asked, and when. */
   private readonly newestSeen: ({ known: Known; at: number } | null)[];
@@ -449,7 +453,8 @@ export class Seeker {
       start = first.offset;
     }
     // The range starts at the keyframe itself, so reading it is not a trip of its own.
-    const records = await this.range(d, start, target.offset + 1, signal);
+    const offsets: number[] = [];
+    const records = await this.range(d, start, target.offset + 1, signal, true, offsets);
     const keyframe = records[0];
     if (!keyframe?.keyframe) {
       throw new SeekError('broken', `district ${d} has no keyframe for tick ${target.record.tick}`);
@@ -466,7 +471,8 @@ export class Seeker {
         `district ${d}: the records from the keyframe do not end at tick ${target.record.tick}`,
       );
     }
-    return { records, offset: target.offset, before: await this.lookBack(d, start, keyframe, target.record, signal) };
+    const before = await this.lookBack(d, start, keyframe, target.record, signal);
+    return { records, offset: target.offset, before, offsets };
   }
 
   /**
@@ -582,7 +588,10 @@ export class Seeker {
     for (const [key, known] of this.keyframes[d]!) if (known.offset < oldest) this.keyframes[d]!.delete(key);
   }
 
-  /** The record at `offset`, or null past the log's end. Retention moves `oldest` up as a side effect. */
+  /**
+   * The first record at or after `offset`, or null past the log's end. An offset can hold no record: a Raft log starts
+   * with some, and a leader change adds more. Retention moves `oldest` up as a side effect.
+   */
   private async at(d: number, offset: number, signal: AbortSignal): Promise<Known | null> {
     const from = Math.max(offset, this.oldest[d]!);
     const cache = this.records[d]!;
@@ -594,10 +603,17 @@ export class Seeker {
       cache.set(from, hit);
       return hit;
     }
-    const page = await this.read(d, from, from + 1, false, signal);
-    const first = page.records[0];
-    if (!first) return null;
-    return this.keep(d, first.offset, this.decode(d, first));
+    // One offset first; past a run that holds no record the window doubles, so a long one costs a few reads.
+    for (let next = from, width = 1; ; width = Math.min(width * 2, MAX_SKIP_WINDOW)) {
+      const page = await this.read(d, next, next + width, false, signal);
+      const first = page.records[0];
+      if (first) {
+        if (from === this.oldest[d]!) this.oldest[d] = first.offset;
+        return this.keep(d, first.offset, this.decode(d, first));
+      }
+      if (page.nextOffset <= next) return null;
+      next = page.nextOffset;
+    }
   }
 
   private decode(d: number, r: { offset: number; payload: Uint8Array }): TickRecord {
@@ -746,7 +762,8 @@ export class Seeker {
       if (side < 0) {
         if (!best || rec.offset > best.offset) best = rec;
       } else {
-        hi = Math.min(hi, rec.offset);
+        // Nothing from the guess up to this record, which may be further on, is a candidate.
+        hi = Math.min(hi, guess);
       }
       anchor = rec;
     }
@@ -754,7 +771,7 @@ export class Seeker {
   }
 
   /**
-   * Records `from` up to, not including, `end`, in order. The first page says how many records a page holds; the rest
+   * Records `from` up to, not including, `end`, in order, leaving out offsets that hold none. The first page says how many records a page holds; the rest
    * are then read together. What is cached is not read again.
    */
   private async range(
@@ -763,14 +780,17 @@ export class Seeker {
     end: number,
     signal: AbortSignal,
     remember = true,
+    offsets?: number[],
   ): Promise<TickRecord[]> {
     const cache = this.records[d]!;
     const got = new Map<number, TickRecord>();
+    /** Offsets a page has answered for, with a record or not. */
+    const answered = new Set<number>();
     let size = 0;
     for (;;) {
       signal.throwIfAborted();
       let next = from;
-      while (next < end && (got.has(next) || cache.has(next))) next++;
+      while (next < end && (answered.has(next) || cache.has(next))) next++;
       if (next >= end) break;
       const starts = [next];
       if (size > 0) {
@@ -782,10 +802,11 @@ export class Seeker {
       );
       pages.forEach((page, i) => {
         const start = starts[i]!;
-        if (page.nextOffset <= start || page.records.length === 0) {
+        if (page.nextOffset <= start) {
           throw new SeekError('broken', `district ${d}: the log stopped at ${start}, before ${end}`);
         }
         if (size === 0) size = this.stats.pageSize = page.nextOffset - start;
+        for (let o = start; o < Math.min(page.nextOffset, end); o++) answered.add(o);
         for (const r of page.records) {
           const record = this.decode(d, r);
           if (remember) this.keep(d, r.offset, record);
@@ -796,9 +817,13 @@ export class Seeker {
     const out: TickRecord[] = [];
     for (let o = from; o < end; o++) {
       const record = got.get(o) ?? cache.get(o)?.record;
-      if (!record) throw new SeekError('broken', `district ${d}: offset ${o} was not read`);
+      if (!record) {
+        if (answered.has(o)) continue;
+        throw new SeekError('broken', `district ${d}: offset ${o} was not read`);
+      }
       if (!got.has(o)) this.stats.hits++;
       out.push(record);
+      offsets?.push(o);
     }
     return out;
   }

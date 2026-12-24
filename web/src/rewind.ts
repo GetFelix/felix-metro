@@ -6,8 +6,8 @@ import { WINDOW } from './construction';
 import type { SeekResult } from './seek';
 
 interface Run {
-  /** The offset of `records[0]`; the records are consecutive in the log. */
-  first: number;
+  /** The offset of each record: the log has offsets that hold none. */
+  offsets: number[];
   records: TickRecord[];
 }
 
@@ -26,7 +26,10 @@ export class Hour {
 
   static from(seek: SeekResult): Hour {
     return new Hour(
-      seek.districts.map((d) => ({ first: d.offset - d.records.length + 1, records: [...d.records] })),
+      seek.districts.map((d) => ({
+        offsets: d.offsets ? [...d.offsets] : d.records.map((_, i) => d.offset - d.records.length + 1 + i),
+        records: [...d.records],
+      })),
       seek.districts.map((d) => d.before),
     );
   }
@@ -60,10 +63,11 @@ export class Hour {
     const run = this.runs[district];
     if (!run) return;
     if (record.keyframe) {
-      this.runs[district] = { first: offset, records: [record] };
+      this.runs[district] = { offsets: [offset], records: [record] };
       this.before[district] = [];
-    } else if (offset === run.first + run.records.length) {
+    } else if (offset > run.offsets.at(-1)! && record.tick === run.records.at(-1)!.tick + 1) {
       run.records.push(record);
+      run.offsets.push(offset);
     }
   }
 
@@ -83,7 +87,8 @@ export class Hour {
         // A building just built before the keyframe is still rising, which only the records before it can tell.
         return {
           records,
-          offset: r.first + records.length - 1,
+          offset: r.offsets[records.length - 1]!,
+          offsets: r.offsets.slice(0, records.length),
           before: at - r.records[0]!.tick < WINDOW ? (this.before[d] ?? []) : [],
         };
       }),
