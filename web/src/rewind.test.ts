@@ -109,6 +109,26 @@ describe('Hour', () => {
   });
 });
 
+describe('Hour over a log with offsets that hold no record', () => {
+  it('takes the next tick after a gap, and answers with the offsets the log has', () => {
+    const seek = seekTo(300);
+    // Ticks 241 and on sit five offsets further than their tick.
+    for (const d of seek.districts) {
+      d.offsets = d.records.map((r) => (r.tick > 240 ? r.tick + 5 : r.tick));
+      d.offset = 305;
+    }
+    const hour = Hour.from(seek);
+    for (let d = 0; d < 2; d++) hour.add(d, 310, record(d, 301));
+    expect(hour.end).toBe(301);
+    expect(hour.at(301)!.districts[0]!.offset).toBe(310);
+    expect(hour.at(250)!.districts[0]!.offset).toBe(255);
+    // A replayed tick and a jump over one are left out.
+    hour.add(0, 311, record(0, 301));
+    hour.add(0, 312, record(0, 303));
+    expect(hour.at(303)!.districts[0]!.offset).toBe(310);
+  });
+});
+
 describe('neighbours', () => {
   it('names the last tick of the hour before and of the hour after', () => {
     expect(neighbours(500, 0, 2000)).toEqual([479, 959]);

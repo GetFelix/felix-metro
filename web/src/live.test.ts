@@ -54,8 +54,13 @@ class FakeGateway {
   commit(district: number, live = true, skippedBefore = 0, keyframe = false): void {
     const log = this.logs[district]!;
     if (keyframe) this.keyframes.set(district, log.length);
-    log.push(bytes(log.length, district, keyframe));
+    // Ticks are counted from the records, which holes left by `hole` are not.
+    log.push(bytes(log.filter(() => true).length, district, keyframe));
     if (live) this.deliver(district, log.length - 1, skippedBefore);
+  }
+  /** Offsets that hold no event, as a new leader leaves. */
+  hole(district: number, n: number): void {
+    this.logs[district]!.length += n;
   }
   deliver(district: number, offset: number, skippedBefore = 0): void {
     this.handlers.get(`d0${district}`)?.({
@@ -83,7 +88,7 @@ class FakeGateway {
     const log = this.logs[shard]!;
     const stop = Math.min(end ?? log.length, log.length);
     const records = [];
-    for (let o = from; o < stop; o++) records.push({ offset: o, payload: log[o]! });
+    for (let o = from; o < stop; o++) if (log[o]) records.push({ offset: o, payload: log[o]! });
     return { records, nextOffset: stop };
   }
   async stateGet(_stream: string, _key: string, shard: number): Promise<StateValue> {
@@ -128,6 +133,21 @@ describe('follow', () => {
     expect(gateway.subscribes).toBe(2);
     expect(gateway.reads.at(-1)).toEqual([0, 3, 6]);
     expect(state.ticks[0]).toBe(5);
+  });
+
+  it('takes a jump over offsets that hold no event, live and from the log', async () => {
+    const { gateway, state, failed } = await start(1, (g) => {
+      g.hole(0, 2);
+      commits(g, 2);
+      g.hole(0, 1);
+      commits(g, 2);
+    });
+    gateway.hole(0, 3);
+    gateway.commit(0, true, 3);
+    await settle();
+    expect(state.ticks[0]).toBe(4);
+    expect(gateway.subscribes).toBe(1);
+    expect(failed).toEqual([]);
   });
 
   it('resubscribes when offsets jump, and keeps going afterwards', async () => {

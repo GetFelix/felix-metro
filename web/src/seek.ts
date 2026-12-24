@@ -38,6 +38,8 @@ const CLOSED_RETRIES = 2;
 const NEWEST_MS = 1000;
 /** Records of a district handed over at a time by a scan: a city hour. */
 const SCAN_BATCH = TICKS_PER_HOUR;
+/** The most offsets one read for the next record spans. */
+const MAX_SKIP_WINDOW = 1 << 20;
 /** Rounds of seeking while retention moves under it, or while districts settle on one tick. */
 const MAX_ROUNDS = 8;
 
@@ -88,6 +90,8 @@ export interface DistrictSeek {
    * may have begun before the keyframe; empty otherwise. See {@link CityState.recover}.
    */
   before: TickRecord[];
+  /** The offset of each of `records`; absent when they are consecutive and end at `offset`. */
+  offsets?: number[];
 }
 
 export interface SeekResult {
@@ -449,7 +453,8 @@ export class Seeker {
       start = first.offset;
     }
     // The range starts at the keyframe itself, so reading it is not a trip of its own.
-    const records = await this.range(d, start, target.offset + 1, signal);
+    const offsets: number[] = [];
+    const records = await this.range(d, start, target.offset + 1, signal, true, offsets);
     const keyframe = records[0];
     if (!keyframe?.keyframe) {
       throw new SeekError('broken', `district ${d} has no keyframe for tick ${target.record.tick}`);
@@ -466,7 +471,8 @@ export class Seeker {
         `district ${d}: the records from the keyframe do not end at tick ${target.record.tick}`,
       );
     }
-    return { records, offset: target.offset, before: await this.lookBack(d, start, keyframe, target.record, signal) };
+    const before = await this.lookBack(d, start, keyframe, target.record, signal);
+    return { records, offset: target.offset, before, offsets };
   }
 
   /**
@@ -597,8 +603,9 @@ export class Seeker {
       cache.set(from, hit);
       return hit;
     }
-    for (let next = from; ; ) {
-      const page = await this.read(d, next, next + 1, false, signal);
+    // One offset first; past a run that holds no record the window doubles, so a long one costs a few reads.
+    for (let next = from, width = 1; ; width = Math.min(width * 2, MAX_SKIP_WINDOW)) {
+      const page = await this.read(d, next, next + width, false, signal);
       const first = page.records[0];
       if (first) {
         if (from === this.oldest[d]!) this.oldest[d] = first.offset;
@@ -773,6 +780,7 @@ export class Seeker {
     end: number,
     signal: AbortSignal,
     remember = true,
+    offsets?: number[],
   ): Promise<TickRecord[]> {
     const cache = this.records[d]!;
     const got = new Map<number, TickRecord>();
@@ -815,6 +823,7 @@ export class Seeker {
       }
       if (!got.has(o)) this.stats.hits++;
       out.push(record);
+      offsets?.push(o);
     }
     return out;
   }

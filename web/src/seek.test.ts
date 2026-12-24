@@ -103,11 +103,13 @@ class FakeHistory {
         );
       }
       const log = this.logs[shard]!;
-      const stop = Math.min(end ?? log.length, log.length, from + PAGE);
+      // A page is capped in records, not in the offsets it passes over.
+      const stop = Math.min(end ?? log.length, log.length);
       const records = [];
-      for (let o = from; o < stop; o++)
-        if (log[o]) records.push({ offset: o, payload: new TextEncoder().encode(JSON.stringify(log[o])) });
-      return { records, nextOffset: Math.max(from, stop) };
+      let next = from;
+      for (; next < stop && records.length < PAGE; next++)
+        if (log[next]) records.push({ offset: next, payload: new TextEncoder().encode(JSON.stringify(log[next])) });
+      return { records, nextOffset: next };
     } finally {
       this.open.set(shard, this.open.get(shard)! - 1);
       this.flying.delete(key);
@@ -589,6 +591,16 @@ describe('seek', () => {
       expect((await seeker(new FakeHistory(2, entries)).seek(t)).districts[0]!.offset).toBeGreaterThanOrEqual(600);
     }
     expect((await s.seek(400)).districts[0]!.offset).toBe(400);
+  });
+
+  it('crosses a long run of offsets that hold no record in a few reads', async () => {
+    const gap = 20_000;
+    const entries = [...ticks(300), ...Array<null>(gap).fill(null), ...ticks(600).slice(300)];
+    const h = new FakeHistory(1, entries);
+    const s = seeker(h, 1);
+    expect((await folded(s, 500, 1)).ticks).toEqual([500]);
+    expect((await s.seek(500)).districts[0]!.offset).toBe(500 + gap);
+    expect(h.reads.length).toBeLessThan(200);
   });
 
   it('finds a tick that landed twice, and one repeated while the sim was paused', async () => {

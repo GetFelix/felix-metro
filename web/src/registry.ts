@@ -62,6 +62,8 @@ export class Registry {
   readonly slot = SLOT;
   /** The offset of the last record handled, or -1 before any. */
   private last = -1;
+  /** The offset of the frame that last showed a loss. */
+  private lossAt = -1;
   private gateway: Gateway | null = null;
   private resyncing = false;
 
@@ -107,7 +109,13 @@ export class Registry {
 
   private onFrame(gateway: Gateway, frame: EventFrame): void {
     if (gateway !== this.gateway || frame.offset === null || frame.offset <= this.last) return;
-    if (frame.skippedBefore > 0 || (this.last >= 0 && frame.offset !== this.last + 1)) return this.lost();
+    // `skippedBefore` offsets hold no event, so only what lies before them can have been missed. A new log starts that
+    // way. A frame that still shows a loss after subscribing again is taken: the log has nothing better to give.
+    if (frame.offset - frame.skippedBefore > this.last + 1 && frame.offset !== this.lossAt) {
+      if (this.resyncing) return;
+      this.lossAt = frame.offset;
+      return this.lost();
+    }
     this.last = frame.offset;
     const entry = parseEntry(frame.payload);
     if (!entry) return;
