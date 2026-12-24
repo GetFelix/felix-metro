@@ -215,8 +215,9 @@ async fn a_city_runs_a_day_with_every_tick_in_every_district() {
             )
             .await
             .unwrap();
-        assert_eq!(state.version, Some(newest), "district {district}");
-        assert_eq!(state.value.as_deref(), Some(&newest.to_le_bytes()[..]));
+        let at = records[&(district as u16)][0].0 + newest;
+        assert_eq!(state.version, Some(at), "district {district}");
+        assert_eq!(state.value.as_deref(), Some(&at.to_le_bytes()[..]));
     }
 
     // Reading at the pointer gives a keyframe that is the sim's state at that tick, which a fresh world stepped
