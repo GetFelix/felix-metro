@@ -16,12 +16,12 @@ const trips: Trips = { trip: () => undefined };
 const PAGE = 64;
 
 /** A log entry: a tick of epoch 1, or `[epoch, tick]`. */
-type Entry = number | [number, number];
+type Entry = number | [number, number] | null;
 
 /**
  * A history as the gateway answers it: ranged reads of at most PAGE records, `trimmed` before the oldest offset, the
  * newest keyframe under `state_get` for the key a district's records are routed by. Entries are listed per offset so a log
- * with holes, repeats and restarts can be written.
+ * with holes, repeats and restarts can be written. A `null` entry is an offset that holds no record.
  */
 class FakeHistory {
   reads: [number, number, number][] = [];
@@ -46,6 +46,7 @@ class FakeHistory {
     this.logs = Array.from({ length: districts }, (_, d) => {
       let keyframe = 0;
       return (typeof entries === 'function' ? entries(d) : entries).map((entry, offset) => {
+        if (entry === null) return null as unknown as TickRecord;
         const [epoch, tick] = typeof entry === 'number' ? [1, entry] : entry;
         const isKeyframe = tick % keyframeEvery === 0;
         if (isKeyframe) keyframe = offset;
@@ -105,7 +106,7 @@ class FakeHistory {
       const stop = Math.min(end ?? log.length, log.length, from + PAGE);
       const records = [];
       for (let o = from; o < stop; o++)
-        records.push({ offset: o, payload: new TextEncoder().encode(JSON.stringify(log[o])) });
+        if (log[o]) records.push({ offset: o, payload: new TextEncoder().encode(JSON.stringify(log[o])) });
       return { records, nextOffset: Math.max(from, stop) };
     } finally {
       this.open.set(shard, this.open.get(shard)! - 1);
@@ -116,7 +117,7 @@ class FakeHistory {
   async stateGet(_stream: string, key: string, shard: number): Promise<StateValue> {
     if (key !== 'keyframe') return { payload: null, version: null, asOf: 0 };
     const log = this.logs[shard]!;
-    const at = log.map((r) => r.keyframe !== null).lastIndexOf(true);
+    const at = log.map((r) => !!r?.keyframe).lastIndexOf(true);
     const payload = new Uint8Array(8);
     new DataView(payload.buffer).setBigUint64(0, BigInt(at), true);
     return { payload, version: null, asOf: log.length + this.asOfExtra };
@@ -477,6 +478,19 @@ describe('seek', () => {
     const shown = new CityState(city, trips, 1);
     fold(shown, missing);
     expect(shown.ticks).toEqual([99]);
+  });
+
+  it('reads a log that starts past offset 0 and has offsets holding no record', async () => {
+    // As a Raft log does: its first offsets hold no record, and a leader change leaves more of them later.
+    const h = new FakeHistory(2, [null, null, ...ticks(300), null, null, ...ticks(600).slice(300)]);
+    const s = seeker(h);
+    expect(await s.retained()).toEqual({ oldest: 0, newest: 599 });
+    for (const t of [7, 299, 300, 301, 599]) expect((await folded(s, t)).ticks).toEqual([t, t]);
+    const seen: number[] = [];
+    await seeker(h).scan(200, 400, (r) => {
+      if (r.district === 0) seen.push(r.tick);
+    });
+    expect(seen).toEqual(ticks(400).slice(200));
   });
 
   it('settles every district on the nearest earlier tick when only one of them lacks the tick', async () => {
