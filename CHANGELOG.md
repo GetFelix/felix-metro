@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Changed
+
+- The dev stack runs felix-gateway 0.11.1. Older gateways cannot connect to a Felix 0.8 broker, or lose history from it.
+- Built on Felix 0.8.1: the sim's `felix-client` and `felix-wire` pins, the dev stack and CI images.
+- Status badges in the README.
+
+### Fixed
+
+- Time travel and a resident's day work on a log that starts past offset 0 or has offsets holding no record, as a
+  Felix 0.8 log does.
+- The city picker fills on a Felix 0.8 log, and the page no longer subscribes again for offsets that hold no record.
+- A restart and a fork work over a log with offsets that hold no record in its middle, as a leader change leaves. A
+  tick that is really missing is still refused.
+- A leader change while the sim is running no longer stops the city with "another sim is writing it". The sim
+  appends after the offsets that hold no record, and still stops when another writer's record is there.
+- The sim no longer expects a district's log to start at offset 0. On Felix 0.8 it does not, so a new city stopped with
+  "another sim is writing it".
+
 ## [0.3.0] - 2026-11-09
 
 This release uses Felix 0.7.0 and needs a Felix 0.7 broker and control plane.
