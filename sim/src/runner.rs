@@ -32,6 +32,9 @@ pub enum Write {
     Refused { tail: u64 },
 }
 
+/// Records with their offsets, and the offset to read on from.
+pub type Page = (Vec<(u64, Vec<u8>)>, u64);
+
 /// Where a city's districts are committed. Every commit says the offset it
 /// must land at, so the log knows a stale writer or a repeated record.
 pub trait Log: Clone + Send + Sync + 'static {
@@ -68,13 +71,14 @@ pub trait Log: Clone + Send + Sync + 'static {
     fn keyframe(&self, district: u16) -> impl Future<Output = Result<Option<u64>>> + Send;
 
     /// Up to `max` records of `district` from `offset` on, each with its
-    /// offset. Empty at the tail.
+    /// offset, and the offset to read on from. Empty only at the tail, where
+    /// that offset is the next to be written. Some offsets hold no record.
     fn read_from(
         &self,
         district: u16,
         offset: u64,
         max: u32,
-    ) -> impl Future<Output = Result<Vec<(u64, Vec<u8>)>>> + Send;
+    ) -> impl Future<Output = Result<Page>> + Send;
 
     /// The commands at offsets `from..until` of the city's command stream, less
     /// any that carry no sender stamp.

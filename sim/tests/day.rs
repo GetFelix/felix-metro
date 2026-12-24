@@ -20,7 +20,7 @@ use felix_metro_core::{City, TICKS_PER_DAY};
 use felix_metro_sim::{
     Connection, FelixLog, Settings, connect, events_stream, load_history, run_city, state_at,
 };
-use felix_metro_sim::{Log, Marked, Write};
+use felix_metro_sim::{Log, Marked, Page, Write};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -316,12 +316,7 @@ impl Log for Steered {
         self.inner.keyframe(district).await
     }
 
-    async fn read_from(
-        &self,
-        district: u16,
-        offset: u64,
-        max: u32,
-    ) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+    async fn read_from(&self, district: u16, offset: u64, max: u32) -> anyhow::Result<Page> {
         self.inner.read_from(district, offset, max).await
     }
 

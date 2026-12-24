@@ -23,6 +23,6 @@ pub use markers::Marked;
 pub use registry::{REGISTRY_STREAM, announce, announce_later};
 pub use resume::History;
 pub use runner::{
-    Done, Log, Settings, Write, load_history, run_city, run_city_with, run_with_history,
+    Done, Log, Page, Settings, Write, load_history, run_city, run_city_with, run_with_history,
 };
 pub use world::state_at;

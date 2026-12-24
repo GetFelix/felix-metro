@@ -95,6 +95,13 @@ impl Memory {
         log
     }
 
+    /// Takes `n` offsets of `district` for no record, as a new leader does.
+    fn leader_change(&self, district: u16, n: usize) {
+        let mut shards = self.shards.lock().unwrap();
+        let shard = shards.entry(district).or_default();
+        shard.extend(std::iter::repeat_n(Vec::new(), n));
+    }
+
     /// Drops what retention would: `district` no longer holds offsets below `floor`.
     fn trim(&self, district: u16, floor: u64) {
         self.floors.lock().unwrap().insert(district, floor);
@@ -113,7 +120,12 @@ impl Memory {
         let shards = self.shards.lock().unwrap();
         shards
             .get(&district)
-            .map(|r| r.iter().map(|b| TickRecord::decode(b).unwrap()).collect())
+            .map(|r| {
+                r.iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| TickRecord::decode(b).unwrap())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -204,7 +216,7 @@ impl Log for Memory {
         past_the_tail(offset, self.base + shard.map_or(0, Vec::len) as u64)?;
         Ok(offset
             .checked_sub(self.base)
-            .and_then(|at| shard?.get(at as usize).cloned()))
+            .and_then(|at| shard?.get(at as usize).filter(|b| !b.is_empty()).cloned()))
     }
 
     async fn first_offset(&self, district: u16) -> Result<u64> {
@@ -218,29 +230,33 @@ impl Log for Memory {
             }
             .into());
         }
-        Ok(self.base)
+        let shards = self.shards.lock().unwrap();
+        let shard = shards.get(&district).map_or(&[][..], Vec::as_slice);
+        let empty = shard.iter().take_while(|b| b.is_empty()).count();
+        Ok(self.base + empty as u64)
     }
 
     async fn keyframe(&self, district: u16) -> Result<Option<u64>> {
         Ok(self.keyframes.lock().unwrap().get(&district).copied())
     }
 
-    async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Vec<(u64, Vec<u8>)>> {
+    async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Page> {
         let offset = offset.max(self.floor(district));
         let shards = self.shards.lock().unwrap();
-        past_the_tail(
-            offset,
-            self.base + shards.get(&district).map_or(0, Vec::len) as u64,
-        )?;
-        Ok(shards.get(&district).map_or_else(Vec::new, |shard| {
-            shard
-                .iter()
-                .enumerate()
-                .skip(offset.saturating_sub(self.base) as usize)
-                .take(max as usize)
-                .map(|(at, bytes)| (self.base + at as u64, bytes.clone()))
-                .collect()
-        }))
+        let shard = shards.get(&district).map_or(&[][..], Vec::as_slice);
+        past_the_tail(offset, self.base + shard.len() as u64)?;
+        let mut records = Vec::new();
+        let mut next = offset.max(self.base);
+        for bytes in shard.iter().skip((next - self.base) as usize) {
+            if records.len() == max as usize {
+                break;
+            }
+            if !bytes.is_empty() {
+                records.push((next, bytes.clone()));
+            }
+            next += 1;
+        }
+        Ok((records, next))
     }
 
     async fn commands(&self, from: u64, until: u64) -> Result<Vec<Incoming>> {

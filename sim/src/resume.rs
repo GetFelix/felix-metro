@@ -122,21 +122,22 @@ pub(crate) async fn read_history<L: Log>(
     // the lookback, read further back rather than refuse: the city has to come back whatever its trips were.
     let mut lookback = lookback;
     loop {
-        let (history, from_start) =
+        let (history, from_start, reached) =
             collect(log, districts, retry, &newest, &at, base, lookback).await?;
-        if from_start || history.travellers_without_departure() == 0 {
+        if from_start || (reached && history.travellers_without_departure() == 0) {
             return Ok(Some(history));
         }
         warn!(
             lookback,
-            "a trip began before the records read, reading further back"
+            "the records read do not reach far enough back, reading further back"
         );
         lookback = lookback.saturating_mul(LOOKBACK_GROWTH).max(LOOKBACK);
     }
 }
 
 /// Reads every district from `lookback` records before the keyframe at `base`
-/// to its end. The flag is true when that reached the start of every log.
+/// to its end. The first flag is true when that reached the start of every log,
+/// the second when every district was read from the tick at `base` or before.
 async fn collect<L: Log>(
     log: &L,
     districts: usize,
@@ -145,8 +146,9 @@ async fn collect<L: Log>(
     at: &[Option<u32>],
     base: Option<u32>,
     lookback: u64,
-) -> Result<(History, bool)> {
+) -> Result<(History, bool, bool)> {
     let mut from_start = true;
+    let mut reached = true;
     let mut ticks: BTreeMap<u32, Vec<Option<TickRecord>>> = BTreeMap::new();
     let mut tails = Vec::with_capacity(districts);
     for district in 0..districts {
@@ -182,19 +184,15 @@ async fn collect<L: Log>(
         let mut next = start;
         let mut last: Option<u32> = None;
         loop {
-            let page = retrying(retry, "read the log", || {
+            let (page, after) = retrying(retry, "read the log", || {
                 log.read_from(district as u16, next, PAGE)
             })
             .await
             .with_context(|| format!("district {district} from offset {next}"))?;
-            if page.is_empty() {
-                break;
-            }
-            for (offset, bytes) in page {
-                ensure!(
-                    offset == next,
-                    "district {district}: offset {next} is missing from the log"
-                );
+            let done = page.is_empty();
+            // Offsets may be skipped, as a new leader leaves some with no
+            // record. Ticks may not: there is one record for each.
+            for (_, bytes) in page {
                 let record = decode(district, &bytes)?;
                 let tick = record.header.tick;
                 match last {
@@ -206,11 +204,14 @@ async fn collect<L: Log>(
                         tick == 0,
                         "district {district}: the log starts at tick {tick} and has no keyframe to start from"
                     ),
-                    None => {}
+                    None => reached &= base.is_none_or(|base| tick <= base),
                 }
                 last = Some(tick);
-                next += 1;
                 ticks.entry(tick).or_insert_with(|| vec![None; districts])[district] = Some(record);
+            }
+            next = after;
+            if done {
+                break;
             }
         }
         ensure!(
@@ -313,7 +314,7 @@ async fn collect<L: Log>(
         departures,
         cursors,
     };
-    Ok((history, from_start))
+    Ok((history, from_start, reached))
 }
 
 fn decode(district: usize, bytes: &[u8]) -> Result<TickRecord> {

@@ -111,7 +111,7 @@ pub async fn list(client: &Client, connection: &Connection) -> Result<Vec<Regist
             )
             .await
             .context("read the registry")?;
-        if page.records.is_empty() {
+        if page.records.is_empty() && page.next_offset <= next {
             return Ok(found);
         }
         for record in &page.records {
@@ -119,8 +119,8 @@ pub async fn list(client: &Client, connection: &Connection) -> Result<Vec<Regist
                 Ok(record) => found.push(record),
                 Err(err) => warn!(error = %err, "skipped a registry record that does not decode"),
             }
-            next = record.offset + 1;
         }
+        next = page.next_offset;
     }
 }
 

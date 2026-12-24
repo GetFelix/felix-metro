@@ -127,6 +127,83 @@ async fn a_trip_that_began_before_the_lookback_is_found_by_reading_further_back(
     assert!(records(&log) == whole);
 }
 
+/// Harbor run to tick 600, with offsets that hold no record before the first tick, after tick 249 and at the end.
+pub(super) async fn with_leader_changes() -> Memory {
+    let log = Memory::healthy();
+    for stop in [250, 600] {
+        for district in 0..4 {
+            log.leader_change(district, 2);
+        }
+        let history = load_history(&log, 4, &quick(0)).await.unwrap();
+        run_with_history("harbor", harbor(), quick(stop), log.clone(), None, history)
+            .await
+            .unwrap();
+    }
+    for district in 0..4 {
+        log.leader_change(district, 1);
+    }
+    log
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_carries_on_over_offsets_that_hold_no_record() {
+    let log = with_leader_changes().await;
+    let history = load_history(&log, 4, &quick(0)).await.unwrap();
+    run_with_history("harbor", harbor(), quick(800), log.clone(), None, history)
+        .await
+        .unwrap();
+    assert_eq!(records(&log).len(), 4);
+    for district in 0..4 {
+        let ticks: Vec<u32> = log
+            .records(district)
+            .iter()
+            .map(|r| r.header.tick)
+            .collect();
+        assert_eq!(ticks, (0..800).collect::<Vec<_>>(), "district {district}");
+    }
+}
+
+/// District 1 is one keyframe behind, so the others are read from as many offsets back as that is ticks, which offsets
+/// with no record make too few.
+#[tokio::test(start_paused = true)]
+async fn a_restart_reads_further_back_past_offsets_that_hold_no_record() {
+    let log = Memory::healthy();
+    run_city("harbor", harbor(), quick(100), log.clone())
+        .await
+        .unwrap();
+    for district in 0..4 {
+        log.leader_change(district, 2);
+    }
+    let history = load_history(&log, 4, &quick(0)).await.unwrap();
+    run_with_history("harbor", harbor(), quick(241), log.clone(), None, history)
+        .await
+        .unwrap();
+    log.shards.lock().unwrap().get_mut(&1).unwrap().pop();
+    log.keyframes.lock().unwrap().insert(1, 0);
+    let history = read_history(&log, 4, Retry::of(&quick(0)), 0)
+        .await
+        .unwrap();
+    run_with_history("harbor", harbor(), quick(300), log.clone(), None, history)
+        .await
+        .unwrap();
+    for district in 0..4 {
+        assert_eq!(log.records(district).len(), 300, "district {district}");
+    }
+}
+
+/// A record that is really gone leaves a tick out, which no restart can make up.
+#[tokio::test(start_paused = true)]
+async fn a_restart_over_a_log_that_lost_a_tick_is_refused() {
+    let log = with_leader_changes().await;
+    let offset = log.shards.lock().unwrap()[&1].len() - 10;
+    log.shards.lock().unwrap().get_mut(&1).unwrap()[offset].clear();
+    let err = load_history(&log, 4, &quick(0))
+        .await
+        .err()
+        .expect("refused");
+    assert!(format!("{err:#}").contains("follows tick"), "{err:#}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restart_does_not_change_the_epoch_or_the_speed() {
     let mut first = quick(300);
@@ -913,7 +990,7 @@ async fn a_failed_read_of_the_markers_stops_the_start_and_never_a_tick() {
         async fn keyframe(&self, d: u16) -> Result<Option<u64>> {
             self.0.keyframe(d).await
         }
-        async fn read_from(&self, d: u16, o: u64, m: u32) -> Result<Vec<(u64, Vec<u8>)>> {
+        async fn read_from(&self, d: u16, o: u64, m: u32) -> Result<Page> {
             self.0.read_from(d, o, m).await
         }
         async fn commands(&self, f: u64, u: u64) -> Result<Vec<Incoming>> {
