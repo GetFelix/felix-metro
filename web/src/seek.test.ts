@@ -598,11 +598,11 @@ describe('seek', () => {
     const entries = [...ticks(300), ...Array<null>(gap).fill(null), ...ticks(600).slice(300)];
     const h = new FakeHistory(1, entries);
     const s = seeker(h, 1);
-    await s.seek(250);
-    h.reads = [];
-    // Estimated from the keyframe before the run, tick 310 is looked for inside it.
+    const found = await s['at'](0, 300, new AbortController().signal);
+    expect([found?.offset, found?.record.tick]).toEqual([300 + gap, 300]);
+    expect(h.reads.length).toBeLessThan(20);
+    // And a seek across the run still lands on the tick.
     expect((await s.seek(310)).districts[0]!.offset).toBe(310 + gap);
-    expect(h.reads.length).toBeLessThan(200);
   });
 
   it('finds a tick that landed twice, and one repeated while the sim was paused', async () => {
