@@ -145,9 +145,7 @@ describe('Registry', () => {
     gateway.write(created('harbor'), false);
     const subscribe = gateway.subscribe.bind(gateway);
     gateway.subscribe = (s, slot, shard, from, on) =>
-      from < 5
-        ? Promise.reject(new GatewayError('trimmed', 'gone', 5))
-        : subscribe(s, slot, shard, from, on);
+      from < 5 ? Promise.reject(new GatewayError('trimmed', 'gone', 5)) : subscribe(s, slot, shard, from, on);
     const lists: { name: string }[][] = [];
     await new Registry((c) => lists.push(c)).attach(as(gateway));
     expect(names(lists)).toEqual(['harbor']);
