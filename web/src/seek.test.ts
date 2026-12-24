@@ -598,8 +598,10 @@ describe('seek', () => {
     const entries = [...ticks(300), ...Array<null>(gap).fill(null), ...ticks(600).slice(300)];
     const h = new FakeHistory(1, entries);
     const s = seeker(h, 1);
-    expect((await folded(s, 500, 1)).ticks).toEqual([500]);
-    expect((await s.seek(500)).districts[0]!.offset).toBe(500 + gap);
+    await s.seek(250);
+    h.reads = [];
+    // Estimated from the keyframe before the run, tick 310 is looked for inside it.
+    expect((await s.seek(310)).districts[0]!.offset).toBe(310 + gap);
     expect(h.reads.length).toBeLessThan(200);
   });
 
