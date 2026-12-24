@@ -400,15 +400,15 @@ described below. The compose bundle runs Felix 0.8.1. A bundle of an earlier rel
 runs the version its `compose.yml` names: v0.3.0 and older run Felix 0.7 or older.
 
 ```sh
-curl -fsSL https://github.com/GetFelix/felix-metro/releases/download/v0.3.0/felix-metro-compose-0.3.0.tar.gz | tar xz
-cd felix-metro-compose-0.3.0
+curl -fsSL https://github.com/GetFelix/felix-metro/releases/download/v0.4.0/felix-metro-compose-0.4.0.tar.gz | tar xz
+cd felix-metro-compose-0.4.0
 ./up.sh
 ```
 
 It starts the same stack as `dev/up.sh` and returns once the cities are serving. The web
 app is at <http://127.0.0.1:8088>. `./speed.sh` and `./city.sh` work as the `dev/` ones
 do. `SHA256SUMS` on the release lists a checksum for each download, and
-`felix-metro-web-v0.3.0.tar.gz` is the built web app alone.
+`felix-metro-web-v0.4.0.tar.gz` is the built web app alone.
 
 ## Run it locally
 
