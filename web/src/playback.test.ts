@@ -187,6 +187,22 @@ describe('Playback', () => {
     }
   });
 
+  it('takes a live frame that jumps over offsets holding no event, without reading again', async () => {
+    const log = new FakeLog(300);
+    const { p, applied, failures } = start(log, 250);
+    await p.advance(0);
+    await settle();
+    for (let d = 0; d < DISTRICTS; d++) log.logs[d]!.length += 2;
+    for (let d = 0; d < DISTRICTS; d++) {
+      const offset = log.logs[d]!.push(record(300, d, log.speed, log.epoch)) - 1;
+      log.handlers.get(`p0${d}`)?.({ sub: d, offset, skippedBefore: 2, payload: log.logs[d]![offset]! });
+    }
+    await play(p, log, 0.5);
+    expect(failures).toEqual([]);
+    expect(log.reads).toEqual([]);
+    for (let d = 0; d < DISTRICTS; d++) expect(bySeq(applied, d).at(-1)![1]).toBe(300);
+  });
+
   it('treats a read past the log end as nothing yet', async () => {
     const log = new FakeLog(1000);
     const { p, failures } = start(log, 990);

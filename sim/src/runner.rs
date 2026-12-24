@@ -32,6 +32,9 @@ pub enum Write {
     Refused { tail: u64 },
 }
 
+/// Records with their offsets, and the offset to read on from.
+pub type Page = (Vec<(u64, Vec<u8>)>, u64);
+
 /// Where a city's districts are committed. Every commit says the offset it
 /// must land at, so the log knows a stale writer or a repeated record.
 pub trait Log: Clone + Send + Sync + 'static {
@@ -58,18 +61,24 @@ pub trait Log: Clone + Send + Sync + 'static {
         offset: u64,
     ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 
+    /// The offset of the first record `district`'s log holds, or where the first
+    /// will land in an empty one. A Felix log does not start at 0. Fails like a
+    /// read once retention has trimmed the start.
+    fn first_offset(&self, district: u16) -> impl Future<Output = Result<u64>> + Send;
+
     /// The offset of the newest keyframe `district` committed, or `None` before
     /// its first.
     fn keyframe(&self, district: u16) -> impl Future<Output = Result<Option<u64>>> + Send;
 
     /// Up to `max` records of `district` from `offset` on, each with its
-    /// offset. Empty at the tail.
+    /// offset, and the offset to read on from. Empty only at the tail, where
+    /// that offset is the next to be written. Some offsets hold no record.
     fn read_from(
         &self,
         district: u16,
         offset: u64,
         max: u32,
-    ) -> impl Future<Output = Result<Vec<(u64, Vec<u8>)>>> + Send;
+    ) -> impl Future<Output = Result<Page>> + Send;
 
     /// The commands at offsets `from..until` of the city's command stream, less
     /// any that carry no sender stamp.
@@ -223,7 +232,16 @@ pub async fn run_with_history<L: Log>(
     let mut cursor = inbox.is_some().then_some(0);
     let retry = Retry::of(&settings);
     let (mut world, mut speed) = match &history {
-        None => (World::new(city), check_speed(settings.ticks_per_second)?),
+        None => {
+            for (district, shard) in shards.iter_mut().enumerate() {
+                shard.next = retrying(retry, "find where the log starts", || {
+                    log.first_offset(district as u16)
+                })
+                .await
+                .with_context(|| format!("district {district}"))?;
+            }
+            (World::new(city), check_speed(settings.ticks_per_second)?)
+        }
         Some(history) => {
             settings.epoch = history.epoch();
             cursor = history.commands_from();

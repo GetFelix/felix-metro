@@ -114,7 +114,7 @@ const ATTEMPTS = 3;
 class Feed {
   /** The offset of the last record handled, or -1 before any. */
   private last = -1;
-  private waiting: { offset: number | null; record: TickRecord | null }[] = [];
+  private waiting: { offset: number | null; skipped: number; record: TickRecord | null }[] = [];
   private caughtUp = false;
   private resyncing = false;
   /** Counts the sessions this feed has been attached to, so a stale resync does not touch the current one. */
@@ -168,13 +168,14 @@ class Feed {
   }
 
   /**
-   * Take a record at `offset`. False when it cannot be taken yet: the offset skips one, or the record skips a tick.
+   * Take a record at `offset`. False when it cannot be taken yet: the record skips a tick, or a frame jumps past more
+   * offsets than the `skipped` ones before it that hold no event. A read passes over those itself and gives no count.
    * `lenient` takes it anyway, after the log has been tried and cannot do better.
    */
-  private take(offset: number | null, record: TickRecord | null, lenient: boolean): boolean {
+  private take(offset: number | null, record: TickRecord | null, lenient: boolean, skipped?: number): boolean {
     if (offset !== null) {
       if (offset <= this.last) return true;
-      if (this.last >= 0 && offset !== this.last + 1 && !lenient) return false;
+      if (skipped !== undefined && this.last >= 0 && offset - skipped > this.last + 1 && !lenient) return false;
     }
     if (record && this.state.apply(record, lenient) === 'gap') return false;
     if (offset !== null) this.last = offset;
@@ -184,8 +185,8 @@ class Feed {
   private onFrame(frame: EventFrame): void {
     const record = parse(frame.payload);
     if (!this.caughtUp) {
-      this.waiting.push({ offset: frame.offset, record });
-    } else if (frame.skippedBefore > 0 || !this.take(frame.offset, record, false)) {
+      this.waiting.push({ offset: frame.offset, skipped: frame.skippedBefore, record });
+    } else if (!this.take(frame.offset, record, false, frame.skippedBefore)) {
       this.lost();
     }
   }
@@ -225,7 +226,7 @@ class Feed {
     }
     // No await from here to the flag, so no frame lands between the last of the backlog and going live.
     for (const w of this.waiting.splice(0)) {
-      if (!this.take(w.offset, w.record, lenient)) return false;
+      if (!this.take(w.offset, w.record, lenient, w.skipped)) return false;
     }
     this.caughtUp = true;
     return true;

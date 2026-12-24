@@ -142,7 +142,8 @@ class Pump {
     await this.source.subscribe(STREAM, slot(this.district), this.district, this.next, (frame) => {
       if (this.closed || generation !== this.generation || frame.offset === null) return;
       if (frame.offset < this.next) return;
-      if (frame.skippedBefore > 0 || frame.offset !== this.next || this.queue.length >= LISTEN_ROOM) {
+      // Offsets counted by `skippedBefore` hold no event; a jump past them is a loss.
+      if (frame.offset - frame.skippedBefore > this.next || this.queue.length >= LISTEN_ROOM) {
         this.stale = true;
         return;
       }

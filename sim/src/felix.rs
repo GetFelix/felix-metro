@@ -11,7 +11,7 @@ use tracing::warn;
 
 use crate::commands::{Incoming, commands_stream};
 use crate::markers::{self, Marked};
-use crate::runner::{Log, Write};
+use crate::runner::{Log, Page, Write};
 
 /// How to reach Felix and which tenant to act as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +210,12 @@ impl Log for FelixLog {
             .map(|record| record.payload.to_vec()))
     }
 
+    async fn first_offset(&self, district: u16) -> Result<u64> {
+        let (records, next) = self.read_from(district, 0, 1).await?;
+        // With no record, `next` is the tail.
+        Ok(records.first().map_or(next, |(offset, _)| *offset))
+    }
+
     async fn keyframe(&self, district: u16) -> Result<Option<u64>> {
         let state = self
             .client
@@ -232,24 +238,33 @@ impl Log for FelixLog {
             .transpose()
     }
 
-    async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Vec<(u64, Vec<u8>)>> {
-        let page = self
-            .client
-            .read(
-                &self.tenant,
-                &self.namespace,
-                &self.stream,
-                u32::from(district),
-                offset,
-                None,
-                max,
-            )
-            .await?;
-        Ok(page
-            .records
-            .into_iter()
-            .map(|record| (record.offset, record.payload.to_vec()))
-            .collect())
+    async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Page> {
+        let mut from = offset;
+        loop {
+            let page = self
+                .client
+                .read(
+                    &self.tenant,
+                    &self.namespace,
+                    &self.stream,
+                    u32::from(district),
+                    from,
+                    None,
+                    max,
+                )
+                .await?;
+            // A page can hold no record and still move on.
+            if page.records.is_empty() && page.next_offset > from {
+                from = page.next_offset;
+                continue;
+            }
+            let records = page
+                .records
+                .into_iter()
+                .map(|record| (record.offset, record.payload.to_vec()))
+                .collect();
+            return Ok((records, page.next_offset.max(from)));
+        }
     }
 
     async fn commands(&self, from: u64, until: u64) -> Result<Vec<Incoming>> {
@@ -268,7 +283,7 @@ impl Log for FelixLog {
                     0,
                 )
                 .await?;
-            if page.records.is_empty() {
+            if page.records.is_empty() && page.next_offset <= next {
                 break;
             }
             for record in &page.records {

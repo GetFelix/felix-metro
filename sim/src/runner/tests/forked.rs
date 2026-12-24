@@ -8,7 +8,7 @@ use felix_metro_core::record::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-use super::resumed::{command_events, killed, quick, records};
+use super::resumed::{command_events, killed, quick, records, with_leader_changes};
 use super::*;
 use crate::commands::tests::city as harbor;
 use crate::fork::{Forks, Request, copy_history, is_final};
@@ -136,6 +136,67 @@ async fn a_fork_has_the_world_its_parent_had_at_the_fork_tick_and_steps_on_the_s
     assert!(!keyframe_lists(&fork, 720, late));
     assert!(keyframe_lists(&parent, 720, late));
     assert!(!built(&fork, late));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fork_of_a_log_that_starts_past_zero_names_its_own_offsets() {
+    let parent = Memory::starting_at(2);
+    run_city("harbor", harbor(), quick(600), parent.clone())
+        .await
+        .unwrap();
+    let fork = Memory::starting_at(5);
+    assert!(
+        crate::fork::history_kept(&parent, 4, retry())
+            .await
+            .unwrap()
+    );
+    copy_history(&parent, &fork, 4, 500, retry()).await.unwrap();
+    // A repeat finds the copy finished.
+    copy_history(&parent, &fork, 4, 500, retry()).await.unwrap();
+    run_city("harbor~a", fork_city(), quick(800), fork.clone())
+        .await
+        .unwrap();
+    for district in 0..4 {
+        let records = fork.records(district);
+        assert_eq!(records.len(), 800, "district {district}");
+        let mut keyframe = 0;
+        for record in records {
+            let at = 5 + u64::from(record.header.tick);
+            if record.keyframe.is_some() {
+                keyframe = at;
+            }
+            assert_eq!(record.header.keyframe_offset, keyframe, "offset {at}");
+        }
+    }
+}
+
+/// A new leader leaves offsets with no record, in the middle of a log and at its end.
+#[tokio::test(start_paused = true)]
+async fn a_fork_of_a_log_with_offsets_that_hold_no_record_names_its_own_offsets() {
+    let parent = with_leader_changes().await;
+    let fork = Memory::healthy();
+    // Stops part way, gains a leader change of its own, and is then finished.
+    copy_history(&parent, &fork, 4, 250, retry()).await.unwrap();
+    for district in 0..4 {
+        fork.leader_change(district, 3);
+    }
+    copy_history(&parent, &fork, 4, 500, retry()).await.unwrap();
+    run_city("harbor~a", fork_city(), quick(800), fork.clone())
+        .await
+        .unwrap();
+    for district in 0..4 {
+        let records = fork.records(district);
+        assert_eq!(records.len(), 800, "district {district}");
+        let mut keyframe = 0;
+        for record in records {
+            let tick = u64::from(record.header.tick);
+            let at = if tick > 250 { tick + 3 } else { tick };
+            if record.keyframe.is_some() {
+                keyframe = at;
+            }
+            assert_eq!(record.header.keyframe_offset, keyframe, "tick {tick}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
