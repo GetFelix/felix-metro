@@ -122,7 +122,8 @@ not needed at the target scale and is left out.
 - **A restart carries on from the log.** A sim started over a city that has records resumes at the next tick, with everything built and everyone where they were. See [Restart](#restart).
 - **The operator sets it** with `SIM_TICKS_PER_SECOND` when a new city starts (a restarted city keeps its own speed) and a loopback-only HTTP endpoint on the sim (`PUT /cities/<name>/speed`). A builder's `speed` command from the command stream does the same, and a nonzero one resumes a paused city.
 - **The tick number is the city's clock.** Every record carries it. "The city at 08:15 on day 3" is a tick number, and the city at a tick is every district rewound to that tick.
-- **Offsets are per district.** Districts are aligned by tick, never by offset.
+- **Offsets are per district.** Districts are aligned by tick, never by offset. A district's first record is not at
+  offset 0, so the sim asks the log where it starts.
 
 ### Restart
 
@@ -1178,12 +1179,14 @@ district 0 of the same tick, after the `command` event. That event is what the f
 mark it.
 
 **What is copied.** The fork's log holds the parent's whole history up to the fork tick: each district's records from
-tick 0 through the fork tick are copied into the fork's own stream, in order, with two changes. A `command_cursor`
+tick 0 through the fork tick are copied into the fork's own stream, in order, with these changes. A `command_cursor`
 event names a position on the parent's command stream, so it is rewritten to 0, the start of the fork's own. The
 `epoch` and `wall_us` stay as they were. The parent's `forked` events are left out, so a fork's timeline marks only
 the forks made from it, and a restarted fork never takes a sibling for its own child (a city resumes only forks whose
 name is its own plus one part). Because the copy starts at tick 0 and every district commits one record
-per tick, a record keeps its offset, so `keyframe_offset` and the `keyframe` state key stay true without being edited.
+per tick, a tick's offset is the log's first offset plus the tick. A Felix log does not start at 0, and two logs may not
+start at the same offset, so the copy moves each record's `keyframe_offset` by the difference, and the `keyframe` state
+key is written with the new offset.
 
 The other design is to start the fork's log at the keyframe at or before the fork tick and have the page stitch the
 parent's earlier history on in front. It writes about an hour of records instead of the whole past. It was not chosen
@@ -1293,7 +1296,7 @@ anything is built inside it.
 
 **Felix gaps this design runs into**
 
-1. **The page does not use the gateway's time lookup yet.** felix-gateway 0.8.0 exposes `offset_for_time` behind its `time` feature, but the page still estimates and corrects when it seeks. Using it makes a seek one lookup per district.
+1. **The page does not use the gateway's time lookup yet.** The gateway exposes `offset_for_time` behind its `time` feature, but the page still estimates and corrects when it seeks. Using it makes a seek one lookup per district.
 2. **Per-shard subscribe through the gateway.** Done: the gateway's `read` and `subscribe` take a shard, and the page subscribes to each district's shard (`live.ts`). Kept here because it was a gap when the design was written.
 3. **Tiered storage has no read path.** Offloaded segments cannot be read back, so history older than local retention is gone. Felix tracks the work in [felix#172](https://github.com/GetFelix/felix/issues/172) (offload and cold-tier reads); this project does not enable tiered storage until reads work.
 4. **A commit is not idempotent.** A retried tick can land twice; readers dedupe on `(epoch, district, tick)`.

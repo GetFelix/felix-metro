@@ -41,6 +41,9 @@ struct Memory {
     /// `(district, offset)` of every append, in the order they happened.
     order: Arc<Mutex<Vec<(u16, u64)>>>,
     script: Script,
+    /// The offset of each district's first record. A Felix log on Raft starts
+    /// past 0.
+    base: u64,
     /// The first offset each district still holds, as retention leaves it.
     floors: Arc<Mutex<HashMap<u16, u64>>>,
     /// Called with `(district, offset)` after each append.
@@ -56,6 +59,7 @@ impl Memory {
             commands: Arc::default(),
             sends: Arc::default(),
             order: Arc::default(),
+            base: 0,
             floors: Arc::default(),
             script: Arc::new(script),
             hook: Arc::new(|_, _| {}),
@@ -82,6 +86,13 @@ impl Memory {
 
     fn healthy() -> Memory {
         Memory::new(|_, _, _| None)
+    }
+
+    /// A healthy log whose first record lands at `base`.
+    fn starting_at(base: u64) -> Memory {
+        let mut log = Memory::healthy();
+        log.base = base;
+        log
     }
 
     /// Drops what retention would: `district` no longer holds offsets below `floor`.
@@ -115,10 +126,9 @@ impl Memory {
     ) -> Write {
         let mut shards = self.shards.lock().unwrap();
         let shard = shards.entry(district).or_default();
-        if shard.len() as u64 != expected {
-            return Write::Refused {
-                tail: shard.len() as u64,
-            };
+        let tail = self.base + shard.len() as u64;
+        if tail != expected {
+            return Write::Refused { tail };
         }
         shard.push(record);
         drop(shards);
@@ -165,7 +175,7 @@ impl Log for Memory {
                 self.append(district, expected, vec![9, 9, 9], (false, None));
                 std::future::pending().await
             }
-            Some(Fault::Permanent) => Err(felix_client::CommitError::Unsupported.into()),
+            Some(Fault::Permanent) => Err(felix_client::CommitError::EventCount(2).into()),
             Some(Fault::Slow(wait)) => {
                 tokio::time::sleep(wait).await;
                 Ok(self.append(district, expected, record, state))
@@ -191,8 +201,24 @@ impl Log for Memory {
         }
         let shards = self.shards.lock().unwrap();
         let shard = shards.get(&district);
-        past_the_tail(offset, shard.map_or(0, Vec::len))?;
-        Ok(shard.and_then(|shard| shard.get(offset as usize).cloned()))
+        past_the_tail(offset, self.base + shard.map_or(0, Vec::len) as u64)?;
+        Ok(offset
+            .checked_sub(self.base)
+            .and_then(|at| shard?.get(at as usize).cloned()))
+    }
+
+    async fn first_offset(&self, district: u16) -> Result<u64> {
+        let floor = self.floor(district);
+        if floor > 0 {
+            return Err(felix_client::SubscribeCursorError {
+                reason: felix_wire::CursorErrorReason::TooOld,
+                requested: 0,
+                available: floor,
+                trim_headers: None,
+            }
+            .into());
+        }
+        Ok(self.base)
     }
 
     async fn keyframe(&self, district: u16) -> Result<Option<u64>> {
@@ -202,14 +228,17 @@ impl Log for Memory {
     async fn read_from(&self, district: u16, offset: u64, max: u32) -> Result<Vec<(u64, Vec<u8>)>> {
         let offset = offset.max(self.floor(district));
         let shards = self.shards.lock().unwrap();
-        past_the_tail(offset, shards.get(&district).map_or(0, Vec::len))?;
+        past_the_tail(
+            offset,
+            self.base + shards.get(&district).map_or(0, Vec::len) as u64,
+        )?;
         Ok(shards.get(&district).map_or_else(Vec::new, |shard| {
             shard
                 .iter()
                 .enumerate()
-                .skip(offset as usize)
+                .skip(offset.saturating_sub(self.base) as usize)
                 .take(max as usize)
-                .map(|(at, bytes)| (at as u64, bytes.clone()))
+                .map(|(at, bytes)| (self.base + at as u64, bytes.clone()))
                 .collect()
         }))
     }
@@ -227,12 +256,12 @@ impl Log for Memory {
 }
 
 /// Felix answers a read at the tail with nothing and one past it with an error.
-fn past_the_tail(offset: u64, len: usize) -> Result<()> {
-    if offset > len as u64 {
+fn past_the_tail(offset: u64, tail: u64) -> Result<()> {
+    if offset > tail {
         return Err(felix_client::SubscribeCursorError {
             reason: felix_wire::CursorErrorReason::InFuture,
             requested: offset,
-            available: len as u64,
+            available: tail,
             trim_headers: None,
         }
         .into());
@@ -774,6 +803,18 @@ async fn the_log_and_the_city_are_the_same_at_any_speed_and_a_seek_finds_its_tic
             assert_eq!(guess, u64::from(target));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_city_on_a_log_that_starts_past_zero_runs_and_restarts() {
+    let log = Memory::starting_at(2);
+    run_city("harbor", city(), settings(300), log.clone())
+        .await
+        .unwrap();
+    run_city("harbor", city(), settings(500), log.clone())
+        .await
+        .expect("the run over the first one's log");
+    assert_whole(&log, 500);
 }
 
 #[tokio::test(start_paused = true)]

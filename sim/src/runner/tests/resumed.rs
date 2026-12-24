@@ -907,6 +907,9 @@ async fn a_failed_read_of_the_markers_stops_the_start_and_never_a_tick() {
         async fn read(&self, d: u16, o: u64) -> Result<Option<Vec<u8>>> {
             self.0.read(d, o).await
         }
+        async fn first_offset(&self, d: u16) -> Result<u64> {
+            self.0.first_offset(d).await
+        }
         async fn keyframe(&self, d: u16) -> Result<Option<u64>> {
             self.0.keyframe(d).await
         }

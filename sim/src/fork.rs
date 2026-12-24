@@ -219,8 +219,8 @@ pub(crate) fn asks_to_fork(city: &str, incoming: &[Incoming]) -> bool {
     })
 }
 
-/// Whether every district of `log` still holds offset 0, where a fork's copy
-/// starts. Retention trims a log from the front, and Felix answers a read below
+/// Whether every district of `log` still holds its first record, where a fork's
+/// copy starts. Retention trims a log from the front, and Felix answers a read below
 /// what it kept with a `TooOld` cursor error, which retrying cannot change.
 pub(crate) async fn history_kept<L: Log>(log: &L, districts: usize, retry: Retry) -> Result<bool> {
     for district in 0..districts {
@@ -228,7 +228,11 @@ pub(crate) async fn history_kept<L: Log>(log: &L, districts: usize, retry: Retry
             retry,
             "read the first record of a district",
             || async move {
-                match log.read(district as u16, 0).await {
+                let read = match log.first_offset(district as u16).await {
+                    Ok(at) => log.read(district as u16, at).await,
+                    Err(err) => Err(err),
+                };
+                match read {
                     Err(err) if is_too_old(&err) => Ok(None),
                     read => read,
                 }
@@ -242,7 +246,7 @@ pub(crate) async fn history_kept<L: Log>(log: &L, districts: usize, retry: Retry
     Ok(true)
 }
 
-fn is_too_old(err: &anyhow::Error) -> bool {
+pub(crate) fn is_too_old(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<felix_client::SubscribeCursorError>()
@@ -250,11 +254,10 @@ fn is_too_old(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Copies every district's records `0..=through` from `parent` to `child`.
+/// Copies every district's ticks `0..=through` from `parent` to `child`.
 /// Picks up where an earlier copy stopped, so a repeat finishes the job and a
-/// finished copy writes nothing. A record keeps its offset, because every
-/// district commits one per tick from tick 0, which keeps `keyframe_offset`
-/// true; the command stream position is rewritten to the start of the fork's
+/// finished copy writes nothing. The two logs may start at different offsets,
+/// so `keyframe_offset` is moved by the difference; the command stream position is rewritten to the start of the fork's
 /// own, and the `forked` events of the parent's other forks are left out.
 pub(crate) async fn copy_history<L: Log>(
     parent: &L,
@@ -286,41 +289,62 @@ async fn copy_district<L: Log>(
     retry: Retry,
 ) -> Result<()> {
     let end = u64::from(through) + 1;
-    let mut next = retrying(retry, "find the end of the fork's log", || {
-        tail(child, district)
+    // Every district commits one record per tick from tick 0, so a tick's offset
+    // is its log's first offset plus the tick.
+    let from = retrying(retry, "find where the parent's log starts", || {
+        parent.first_offset(district)
     })
     .await?;
-    if next > end {
+    let to = retrying(retry, "find where the fork's log starts", || {
+        child.first_offset(district)
+    })
+    .await?;
+    let mut copied = retrying(retry, "find the end of the fork's log", || {
+        tail(child, district)
+    })
+    .await?
+        - to;
+    if copied > end {
         return Err(Impossible(format!(
-            "the fork's log already holds {next} records, past the fork tick {through}"
+            "the fork's log already holds {copied} records, past the fork tick {through}"
         ))
         .into());
     }
-    while next < end {
-        let want = u32::try_from(end - next).map_or(PAGE, |n| n.min(PAGE));
+    while copied < end {
+        let want = u32::try_from(end - copied).map_or(PAGE, |n| n.min(PAGE));
         let page = retrying(retry, "read the parent's log", || {
-            parent.read_from(district, next, want)
+            parent.read_from(district, from + copied, want)
         })
         .await?;
         if page.is_empty() {
             return Err(Impossible(format!(
-                "the parent's log ends at {next}, before tick {through}"
+                "the parent's log ends at tick {copied}, before tick {through}"
             ))
             .into());
         }
-        for (offset, bytes) in page.into_iter().take_while(|(offset, _)| *offset < end) {
+        for (offset, bytes) in page
+            .into_iter()
+            .take_while(|(offset, _)| *offset < from + end)
+        {
             ensure!(
-                offset == next,
-                "offset {next} is missing from the parent's log"
+                offset == from + copied,
+                "offset {} is missing from the parent's log",
+                from + copied
             );
             let mut record = TickRecord::decode(&bytes)
                 .with_context(|| format!("offset {offset} does not decode"))?;
             ensure!(
-                u64::from(record.header.tick) == offset && record.header.district == district,
+                u64::from(record.header.tick) == copied && record.header.district == district,
                 "offset {offset} holds tick {} of district {}",
                 record.header.tick,
                 record.header.district
             );
+            record.header.keyframe_offset = record
+                .header
+                .keyframe_offset
+                .checked_sub(from)
+                .with_context(|| format!("offset {offset} names a keyframe before the log"))?
+                + to;
             for event in &mut record.events {
                 if let Event::CommandCursor { next } = event {
                     *next = 0;
@@ -332,8 +356,9 @@ async fn copy_district<L: Log>(
                 .retain(|event| !matches!(event, Event::Forked { .. }));
             let keyframe = record.keyframe.is_some();
             let bytes = record.encode().context("encode a copied record")?;
-            commit_until_written(child, district, next, bytes, (keyframe, None), retry).await?;
-            next += 1;
+            let at = to + copied;
+            commit_until_written(child, district, at, bytes, (keyframe, None), retry).await?;
+            copied += 1;
         }
     }
     Ok(())
@@ -343,7 +368,10 @@ async fn copy_district<L: Log>(
 /// a Felix log is an error, so this walks forward from the newest keyframe
 /// (committed with its record, so it is in the log) to the empty page at the tail.
 async fn tail<L: Log>(log: &L, district: u16) -> Result<u64> {
-    let mut next = log.keyframe(district).await?.unwrap_or(0);
+    let mut next = match log.keyframe(district).await? {
+        Some(keyframe) => keyframe,
+        None => log.first_offset(district).await?,
+    };
     loop {
         let page = log.read_from(district, next, PAGE).await?;
         let Some((last, _)) = page.last() else {

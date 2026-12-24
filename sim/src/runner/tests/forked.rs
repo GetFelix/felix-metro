@@ -139,6 +139,38 @@ async fn a_fork_has_the_world_its_parent_had_at_the_fork_tick_and_steps_on_the_s
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_fork_of_a_log_that_starts_past_zero_names_its_own_offsets() {
+    let parent = Memory::starting_at(2);
+    run_city("harbor", harbor(), quick(600), parent.clone())
+        .await
+        .unwrap();
+    let fork = Memory::starting_at(5);
+    assert!(
+        crate::fork::history_kept(&parent, 4, retry())
+            .await
+            .unwrap()
+    );
+    copy_history(&parent, &fork, 4, 500, retry()).await.unwrap();
+    // A repeat finds the copy finished.
+    copy_history(&parent, &fork, 4, 500, retry()).await.unwrap();
+    run_city("harbor~a", fork_city(), quick(800), fork.clone())
+        .await
+        .unwrap();
+    for district in 0..4 {
+        let records = fork.records(district);
+        assert_eq!(records.len(), 800, "district {district}");
+        let mut keyframe = 0;
+        for record in records {
+            let at = 5 + u64::from(record.header.tick);
+            if record.keyframe.is_some() {
+                keyframe = at;
+            }
+            assert_eq!(record.header.keyframe_offset, keyframe, "offset {at}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_happens_in_a_fork_stays_out_of_its_parent_and_the_other_way_round() {
     let (parent_log, _, _) = parent().await;
     let before: Vec<_> = records(&parent_log);

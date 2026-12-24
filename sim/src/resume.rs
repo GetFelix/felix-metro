@@ -11,6 +11,7 @@ use felix_metro_core::TICKS_PER_HOUR;
 use felix_metro_core::record::{Doing, Event, TickRecord};
 use tracing::warn;
 
+use crate::fork::is_too_old;
 use crate::runner::{Log, Retry};
 use crate::world::{Council, Departure, Policy, World, opening_share};
 
@@ -75,9 +76,12 @@ pub(crate) async fn read_history<L: Log>(
         if offset.is_none() {
             // A district's first record is a keyframe, committed with the state that points at it, so a record
             // with no keyframe is not one this sim wrote.
-            let first = retrying(retry, "look for records", || log.read(district as u16, 0))
-                .await
-                .with_context(|| format!("district {district}"))?;
+            let first = retrying(retry, "look for records", || async move {
+                let at = log.first_offset(district as u16).await?;
+                log.read(district as u16, at).await
+            })
+            .await
+            .with_context(|| format!("district {district}"))?;
             ensure!(
                 first.is_none(),
                 "district {district} holds records but no keyframe; another sim is writing it, or this is not a city this sim started"
@@ -146,9 +150,19 @@ async fn collect<L: Log>(
     let mut ticks: BTreeMap<u32, Vec<Option<TickRecord>>> = BTreeMap::new();
     let mut tails = Vec::with_capacity(districts);
     for district in 0..districts {
+        // Where the district's log starts. A trimmed one no longer says, and then
+        // every offset read below is past it anyway.
+        let first = retrying(retry, "find where the log starts", || async move {
+            match log.first_offset(district as u16).await {
+                Err(err) if is_too_old(&err) => Ok(0),
+                first => first,
+            }
+        })
+        .await
+        .with_context(|| format!("district {district}"))?;
         let Some(keyframe) = newest[district] else {
             tails.push(Tail {
-                next: 0,
+                next: first,
                 keyframe: 0,
             });
             continue;
@@ -160,10 +174,11 @@ async fn collect<L: Log>(
                     .checked_sub(behind)
                     .with_context(|| format!("district {district}: fewer records than ticks since the keyframe at {base}"))?
                     .saturating_sub(lookback)
+                    .max(first)
             }
-            None => 0,
+            None => first,
         };
-        from_start &= start == 0;
+        from_start &= start == first;
         let mut next = start;
         let mut last: Option<u32> = None;
         loop {

@@ -210,6 +210,26 @@ impl Log for FelixLog {
             .map(|record| record.payload.to_vec()))
     }
 
+    async fn first_offset(&self, district: u16) -> Result<u64> {
+        let page = self
+            .client
+            .read(
+                &self.tenant,
+                &self.namespace,
+                &self.stream,
+                u32::from(district),
+                0,
+                None,
+                1,
+            )
+            .await?;
+        // An empty page's `next_offset` is the tail.
+        Ok(page
+            .records
+            .first()
+            .map_or(page.next_offset, |record| record.offset))
+    }
+
     async fn keyframe(&self, district: u16) -> Result<Option<u64>> {
         let state = self
             .client

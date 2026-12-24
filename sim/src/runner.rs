@@ -58,6 +58,11 @@ pub trait Log: Clone + Send + Sync + 'static {
         offset: u64,
     ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 
+    /// The offset of the first record `district`'s log holds, or where the first
+    /// will land in an empty one. A Felix log does not start at 0. Fails like a
+    /// read once retention has trimmed the start.
+    fn first_offset(&self, district: u16) -> impl Future<Output = Result<u64>> + Send;
+
     /// The offset of the newest keyframe `district` committed, or `None` before
     /// its first.
     fn keyframe(&self, district: u16) -> impl Future<Output = Result<Option<u64>>> + Send;
@@ -223,7 +228,16 @@ pub async fn run_with_history<L: Log>(
     let mut cursor = inbox.is_some().then_some(0);
     let retry = Retry::of(&settings);
     let (mut world, mut speed) = match &history {
-        None => (World::new(city), check_speed(settings.ticks_per_second)?),
+        None => {
+            for (district, shard) in shards.iter_mut().enumerate() {
+                shard.next = retrying(retry, "find where the log starts", || {
+                    log.first_offset(district as u16)
+                })
+                .await
+                .with_context(|| format!("district {district}"))?;
+            }
+            (World::new(city), check_speed(settings.ticks_per_second)?)
+        }
         Some(history) => {
             settings.epoch = history.epoch();
             cursor = history.commands_from();

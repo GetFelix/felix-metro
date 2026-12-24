@@ -135,7 +135,7 @@ async fn a_city_runs_a_day_with_every_tick_in_every_district() {
             let tick = i as u32;
             assert_eq!(
                 *offset,
-                u64::from(tick),
+                rows[0].0 + u64::from(tick),
                 "district {district} offsets are dense"
             );
             assert_eq!(
@@ -258,7 +258,7 @@ async fn a_city_runs_a_day_with_every_tick_in_every_district() {
     }
 }
 
-/// A log that sets the city's speed after district 0 commits given offsets.
+/// A log that sets the city's speed after district 0 commits given ticks.
 /// The runner reads the speed once every district has answered, so a change
 /// lands on the tick after.
 #[derive(Clone)]
@@ -283,7 +283,8 @@ impl Log for Steered {
             .commit(district, expected, record, keyframe, markers)
             .await?;
         if district == 0 && written == Write::Written {
-            for (_, to) in self.changes.iter().filter(|(at, _)| *at == expected) {
+            let tick = expected - self.inner.first_offset(district).await?;
+            for (_, to) in self.changes.iter().filter(|(at, _)| *at == tick) {
                 self.speed.send_replace(*to);
                 if *to == 0 {
                     // A pause needs someone to end it.
@@ -304,6 +305,10 @@ impl Log for Steered {
 
     async fn read(&self, district: u16, offset: u64) -> anyhow::Result<Option<Vec<u8>>> {
         self.inner.read(district, offset).await
+    }
+
+    async fn first_offset(&self, district: u16) -> anyhow::Result<u64> {
+        self.inner.first_offset(district).await
     }
 
     async fn keyframe(&self, district: u16) -> anyhow::Result<Option<u64>> {
@@ -515,7 +520,11 @@ async fn a_city_started_again_carries_on_from_its_log() {
         let rows = &records[&district];
         assert_eq!(rows.len(), total as usize, "district {district}");
         for (i, (offset, record)) in rows.iter().enumerate() {
-            assert_eq!(*offset, i as u64, "district {district} offsets are dense");
+            assert_eq!(
+                *offset,
+                rows[0].0 + i as u64,
+                "district {district} offsets are dense"
+            );
             assert_eq!(
                 record.header.tick, i as u32,
                 "district {district}: no tick repeated or missing"
